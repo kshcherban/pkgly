@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   cargo-fmt:
     name: cargo fmt --all --check
@@ -38,9 +42,32 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Test base image selection
+        run: python3 -B -m unittest discover -s tests/ci
+      - name: Pull reusable images
+        id: images
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          base_image=$(bash scripts/ci/base-image.sh "$BASE_SHA" "$image")
+          if [[ -n "$base_image" ]] && docker pull "$base_image"; then
+            docker tag "$base_image" pkgly:test
+            echo "pkgly=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          runner="$image:test-runner-$(git rev-parse HEAD:tests/docker)"
+          if docker pull "$runner"; then
+            docker tag "$runner" pkgly-test-runner:ci
+            echo "runner=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
-      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
+        if: steps.images.outputs.pkgly != 'true' || steps.images.outputs.runner != 'true'
+      - name: Build Pkgly
+        if: steps.images.outputs.pkgly != 'true'
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: .
           file: ./Dockerfile
@@ -48,19 +75,16 @@ jobs:
           load: true
           pull: true
           build-args: CARGO_INCREMENTAL=0
-          cache-from: |
-            type=gha,scope=pkgly
-            type=registry,ref=ghcr.io/kshcherban/pkgly:buildcache-amd64
-          cache-to: type=gha,scope=pkgly,mode=max
-      - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
+          cache-from: type=registry,ref=ghcr.io/kshcherban/pkgly:buildcache-amd64
+      - name: Build integration test runner
+        if: steps.images.outputs.runner != 'true'
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: ./tests/docker
           file: ./tests/docker/Dockerfile.test-runner
           tags: pkgly-test-runner:ci
           load: true
           pull: true
-          cache-from: type=gha,scope=test-runner
-          cache-to: type=gha,scope=test-runner,mode=max
       - name: Check test-runner tools
         run: |
           docker run --rm \
