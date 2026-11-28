@@ -1,3 +1,8 @@
+// ABOUTME: Parses Go repository requests and derives storage and cache paths.
+// ABOUTME: Handles GOPROXY case encoding and generates Go module metadata.
+
+use std::borrow::Cow;
+
 use axum::extract::Path as AxumPath;
 use nr_core::storage::StoragePath;
 
@@ -43,7 +48,7 @@ impl GoModuleRequest {
 
         // Handle special endpoints
         if let Some(module_part) = path.strip_suffix("/@latest") {
-            let module_path = GoModulePath::new(module_part)?;
+            let module_path = parse_proxy_module_path(module_part)?;
             return Ok(GoModuleRequest {
                 module_path,
                 version: None,
@@ -53,7 +58,7 @@ impl GoModuleRequest {
         }
 
         if let Some(module_part) = path.strip_suffix("/@v/list") {
-            let module_path = GoModulePath::new(module_part)?;
+            let module_path = parse_proxy_module_path(module_part)?;
             return Ok(GoModuleRequest {
                 module_path,
                 version: None,
@@ -63,10 +68,10 @@ impl GoModuleRequest {
         }
 
         if let Some((module_part, file_part)) = path.split_once("/@v/") {
-            let module_path = GoModulePath::new(module_part)?;
+            let module_path = parse_proxy_module_path(module_part)?;
 
             if let Some(version_str) = file_part.strip_suffix(".info") {
-                let version = GoVersion::new(version_str)?;
+                let version = parse_proxy_version(version_str)?;
                 return Ok(GoModuleRequest {
                     module_path,
                     version: Some(version),
@@ -76,7 +81,7 @@ impl GoModuleRequest {
             }
 
             if let Some(version_str) = file_part.strip_suffix(".mod") {
-                let version = GoVersion::new(version_str)?;
+                let version = parse_proxy_version(version_str)?;
                 return Ok(GoModuleRequest {
                     module_path,
                     version: Some(version),
@@ -86,7 +91,7 @@ impl GoModuleRequest {
             }
 
             if let Some(version_str) = file_part.strip_suffix(".zip") {
-                let version = GoVersion::new(version_str)?;
+                let version = parse_proxy_version(version_str)?;
                 return Ok(GoModuleRequest {
                     module_path,
                     version: Some(version),
@@ -98,7 +103,7 @@ impl GoModuleRequest {
 
         // Handle deprecated go.mod without version
         if let Some(module_part) = path.strip_suffix("/go.mod") {
-            let module_path = GoModulePath::new(module_part)?;
+            let module_path = parse_proxy_module_path(module_part)?;
             return Ok(GoModuleRequest {
                 module_path,
                 version: None,
@@ -144,6 +149,7 @@ impl GoModuleRequest {
 
     /// Compute a deterministic cache key for the request.
     pub fn cache_key(&self) -> Result<String, RepositoryHandlerError> {
+        // Proxy cache filenames use the escaped version sent by Go clients.
         match &self.request_type {
             GoRequestType::ListVersions => Ok(format!(
                 "{}/@v/list",
@@ -152,17 +158,17 @@ impl GoModuleRequest {
             GoRequestType::VersionInfo => Ok(format!(
                 "{}/@v/{}.info",
                 self.module_path.as_str().trim_matches('/'),
-                self.version_or_not_found()?.as_str()
+                encode_proxy_case(self.version_or_not_found()?.as_str())
             )),
             GoRequestType::GoMod => Ok(format!(
                 "{}/@v/{}.mod",
                 self.module_path.as_str().trim_matches('/'),
-                self.version_or_not_found()?.as_str()
+                encode_proxy_case(self.version_or_not_found()?.as_str())
             )),
             GoRequestType::ModuleZip => Ok(format!(
                 "{}/@v/{}.zip",
                 self.module_path.as_str().trim_matches('/'),
-                self.version_or_not_found()?.as_str()
+                encode_proxy_case(self.version_or_not_found()?.as_str())
             )),
             GoRequestType::Latest => Ok(format!(
                 "{}/@latest",
@@ -257,6 +263,55 @@ impl GoModuleRequest {
             )))
         }
     }
+}
+
+fn parse_proxy_module_path(value: &str) -> Result<GoModulePath, GoModuleError> {
+    let decoded = decode_proxy_case(value)
+        .ok_or_else(|| GoModuleError::InvalidModulePath(value.to_string()))?;
+    GoModulePath::new(decoded)
+}
+
+fn parse_proxy_version(value: &str) -> Result<GoVersion, GoModuleError> {
+    let decoded =
+        decode_proxy_case(value).ok_or_else(|| GoModuleError::InvalidVersion(value.to_string()))?;
+    GoVersion::new(decoded)
+}
+
+fn decode_proxy_case(value: &str) -> Option<String> {
+    // Hosted uploads and direct requests can use the original module path and version.
+    if !value.contains('!') {
+        return Some(value.to_owned());
+    }
+
+    let mut decoded = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '!' => {
+                let letter = chars.next().filter(char::is_ascii_lowercase)?;
+                decoded.push(letter.to_ascii_uppercase());
+            }
+            'A'..='Z' => return None,
+            _ => decoded.push(character),
+        }
+    }
+    Some(decoded)
+}
+
+/// Encode a module path or version for a GOPROXY URL.
+pub(super) fn encode_proxy_case(value: &str) -> Cow<'_, str> {
+    if !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Cow::Borrowed(value);
+    }
+
+    let mut encoded = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_uppercase() {
+            encoded.push('!');
+        }
+        encoded.push(character.to_ascii_lowercase());
+    }
+    Cow::Owned(encoded)
 }
 
 /// Convert an Axum path extractor to a GoModuleRequest

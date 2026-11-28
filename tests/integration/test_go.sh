@@ -1,4 +1,6 @@
 #!/bin/bash
+# ABOUTME: Exercises the Go registry with real uploads and Go client downloads.
+# ABOUTME: Checks case-encoded paths and versions in hosted and proxy repositories.
 # Go integration tests
 # Tests hosted and proxy Go repositories end-to-end
 
@@ -11,8 +13,8 @@ source "${SCRIPT_DIR}/common.sh"
 GO_HOSTED_REPO="${TEST_STORAGE}/go-hosted"
 GO_PROXY_REPO="${TEST_STORAGE}/go-proxy"
 FIXTURE_DIR="/fixtures/go/test-module"
-MODULE_NAME="pkgly.test/test-module"
-VERSION_1="v1.0.0"
+MODULE_NAME="pkgly.test/Test-Module"
+VERSION_1="v1.0.0-RC1"
 VERSION_2="v1.0.1"
 
 print_section "Go Integration Tests"
@@ -289,7 +291,11 @@ module test-consumer-proxy
 
 go 1.21
 
-require github.com/fatih/color v1.16.0
+require (
+    github.com/BurntSushi/toml v1.4.0
+    github.com/fatih/color v1.16.0
+    github.com/kbudde/rabbitmq_exporter v1.0.0-RC1
+)
 EOF
 
 if run_cmd go mod download; then

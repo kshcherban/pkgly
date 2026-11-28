@@ -1,3 +1,6 @@
+// ABOUTME: Tests Go module paths, versions, and repository request parsing.
+// ABOUTME: Covers case encoding at the Go proxy protocol boundary.
+
 #![allow(clippy::expect_used, clippy::panic, clippy::todo, clippy::unwrap_used)]
 use super::*;
 
@@ -156,6 +159,39 @@ fn test_go_module_request_from_path() {
 }
 
 #[test]
+fn test_go_module_request_decodes_proxy_case() {
+    use crate::repository::go::utils::{GoModuleRequest, GoRequestType};
+
+    for (suffix, request_type, version) in [
+        ("/@v/list", GoRequestType::ListVersions, None),
+        ("/@latest", GoRequestType::Latest, None),
+        ("/go.mod", GoRequestType::GoModWithoutVersion, None),
+        (
+            "/@v/v1.2.3-!r!c1.info",
+            GoRequestType::VersionInfo,
+            Some("v1.2.3-RC1"),
+        ),
+        (
+            "/@v/v1.2.3-!r!c1.mod",
+            GoRequestType::GoMod,
+            Some("v1.2.3-RC1"),
+        ),
+        (
+            "/@v/v1.2.3-!r!c1.zip",
+            GoRequestType::ModuleZip,
+            Some("v1.2.3-RC1"),
+        ),
+    ] {
+        let path = format!("github.com/!acme/!widget{suffix}");
+        let request = GoModuleRequest::from_path(&path).expect(&path);
+
+        assert_eq!(request.request_type, request_type);
+        assert_eq!(request.module_path.as_str(), "github.com/Acme/Widget");
+        assert_eq!(request.version.as_ref().map(GoVersion::as_str), version);
+    }
+}
+
+#[test]
 fn test_go_module_request_invalid_paths() {
     use crate::repository::go::utils::GoModuleRequest;
 
@@ -168,6 +204,10 @@ fn test_go_module_request_invalid_paths() {
         "github.com/module/@v/invalid",
         "github.com/module/@latest/",
         "github.com/module/@v/v1.2.3.invalid",
+        "github.com/module!/@latest",
+        "github.com/module/@v/v1.2.3-!.zip",
+        "github.com/module/@v/v1.2.3-!R.zip",
+        "github.com/module/@v/v1.2.3-!!r.zip",
     ];
 
     for path in invalid_paths {
@@ -232,6 +272,14 @@ fn test_go_module_request_cache_keys() {
     assert_eq!(
         zip_request.cache_key().expect("cache key"),
         "github.com/example/module/@v/v1.0.0.zip"
+    );
+
+    // Older proxy caches stored Go's escaped version in the filename.
+    let prerelease_request =
+        GoModuleRequest::from_path("github.com/example/module/@v/v1.0.0-RC1.zip").unwrap();
+    assert_eq!(
+        prerelease_request.cache_key().expect("cache key"),
+        "github.com/example/module/@v/v1.0.0-!r!c1.zip"
     );
 
     let latest_request = GoModuleRequest::from_path("github.com/example/module/@latest").unwrap();

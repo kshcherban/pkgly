@@ -1,3 +1,6 @@
+// ABOUTME: Forwards Go module and checksum database requests to upstream proxies.
+// ABOUTME: Caches and indexes artifacts fetched through Go proxy repositories.
+
 use chrono::Utc;
 use http::{
     StatusCode,
@@ -24,7 +27,7 @@ use uuid::Uuid;
 
 use super::{
     configs::{GoProxyConfig, GoProxyRoute, GoRepositoryConfigType},
-    utils::{GoModuleRequest, GoRequestType},
+    utils::{GoModuleRequest, GoRequestType, encode_proxy_case},
 };
 
 use crate::{
@@ -168,41 +171,45 @@ impl GoProxy {
         base_url: &str,
         request: &GoModuleRequest,
     ) -> Result<String, crate::repository::RepositoryHandlerError> {
-        let module_path = request.module_path.as_str();
+        let module_path = encode_proxy_case(request.module_path.as_str());
+        let version = request
+            .version
+            .as_ref()
+            .map(|version| encode_proxy_case(version.as_str()));
 
         let url_path = match &request.request_type {
             GoRequestType::ListVersions => {
                 format!("{}/@v/list", module_path)
             }
             GoRequestType::VersionInfo => {
-                let version = request.version.as_ref().ok_or_else(|| {
+                let version = version.as_deref().ok_or_else(|| {
                     crate::repository::RepositoryHandlerError::Other(Box::new(
                         crate::utils::bad_request::BadRequestErrors::Other(
                             "Version required for version info request".to_string(),
                         ),
                     ))
                 })?;
-                format!("{}/@v/{}.info", module_path, version.as_str())
+                format!("{}/@v/{}.info", module_path, version)
             }
             GoRequestType::GoMod => {
-                let version = request.version.as_ref().ok_or_else(|| {
+                let version = version.as_deref().ok_or_else(|| {
                     crate::repository::RepositoryHandlerError::Other(Box::new(
                         crate::utils::bad_request::BadRequestErrors::Other(
                             "Version required for go.mod request".to_string(),
                         ),
                     ))
                 })?;
-                format!("{}/@v/{}.mod", module_path, version.as_str())
+                format!("{}/@v/{}.mod", module_path, version)
             }
             GoRequestType::ModuleZip => {
-                let version = request.version.as_ref().ok_or_else(|| {
+                let version = version.as_deref().ok_or_else(|| {
                     crate::repository::RepositoryHandlerError::Other(Box::new(
                         crate::utils::bad_request::BadRequestErrors::Other(
                             "Version required for module zip request".to_string(),
                         ),
                     ))
                 })?;
-                format!("{}/@v/{}.zip", module_path, version.as_str())
+                format!("{}/@v/{}.zip", module_path, version)
             }
             GoRequestType::Latest => {
                 format!("{}/@latest", module_path)
@@ -419,22 +426,26 @@ impl GoProxy {
 
     /// Legacy cache key format used before hierarchical cache layout (for migration).
     fn legacy_cache_key(&self, request: &GoModuleRequest) -> Option<String> {
+        let version = request
+            .version
+            .as_ref()
+            .map(|version| encode_proxy_case(version.as_str()));
         match &request.request_type {
             GoRequestType::ListVersions => Some(format!("list:{}", request.module_path.as_str())),
             GoRequestType::VersionInfo => Some(format!(
                 "info:{}:{}",
                 request.module_path.as_str(),
-                request.version.as_ref()?.as_str()
+                version.as_deref()?
             )),
             GoRequestType::GoMod => Some(format!(
                 "mod:{}:{}",
                 request.module_path.as_str(),
-                request.version.as_ref()?.as_str()
+                version.as_deref()?
             )),
             GoRequestType::ModuleZip => Some(format!(
                 "zip:{}:{}",
                 request.module_path.as_str(),
-                request.version.as_ref()?.as_str()
+                version.as_deref()?
             )),
             GoRequestType::Latest => Some(format!("latest:{}", request.module_path.as_str())),
             GoRequestType::GoModWithoutVersion => {
