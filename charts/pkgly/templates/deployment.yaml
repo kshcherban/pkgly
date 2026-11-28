@@ -30,6 +30,22 @@ spec:
       serviceAccountName: {{ include "pkgly-chart.serviceAccountName" . }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.postgresql.enabled }}
+      initContainers:
+        - name: wait-for-postgresql
+          image: "{{ .Values.postgresql.image.repository }}:{{ .Values.postgresql.image.tag }}"
+          imagePullPolicy: {{ .Values.postgresql.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command: ["/bin/sh", "-ec", "until pg_isready -q; do sleep 2; done"]
+          env:
+            - name: PGHOST
+              value: {{ include "pkgly-chart.postgresqlName" . | quote }}
+            - name: PGUSER
+              value: {{ .Values.postgresql.auth.username | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.postgresql.auth.database | quote }}
+      {{- end }}
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
@@ -54,12 +70,12 @@ spec:
             - name: PKGLY_DATABASE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ default (printf "%s-postgresql" (include "pkgly-chart.fullname" .)) .Values.postgresql.auth.existingSecret }}
+                  name: {{ default (include "pkgly-chart.postgresqlName" .) .Values.postgresql.auth.existingSecret }}
                   key: password
             - name: PKGLY_DATABASE_DATABASE
               value: {{ .Values.postgresql.auth.database | quote }}
             - name: PKGLY_DATABASE_HOST
-              value: "{{ include "pkgly-chart.fullname" . }}-postgresql"
+              value: {{ include "pkgly-chart.postgresqlName" . | quote }}
             - name: PKGLY_DATABASE_PORT
               value: "5432"
             {{- else if and (not .Values.postgresql.enabled) .Values.externalDatabase.secretRef.enabled }}

@@ -1,12 +1,7 @@
 # ABOUTME: Helm chart metadata for Pkgly - Universal artifact repository.
-# ABOUTME: Defines chart version, optional PostgreSQL dependency, and metadata.
+# ABOUTME: Defines chart version and package metadata.
 apiVersion: v2
 appVersion: 0.1.2
-dependencies:
-- condition: postgresql.enabled
-  name: postgresql
-  repository: https://charts.bitnami.com/bitnami
-  version: 18.1.8
 description: Pkgly - Universal artifact repository supporting various packages
 home: https://github.com/kshcherban/pkgly
 keywords:
@@ -25,4 +20,4 @@ name: pkgly
 sources:
 - https://github.com/kshcherban/pkgly
 type: application
-version: 0.5.0
+version: 0.6.0

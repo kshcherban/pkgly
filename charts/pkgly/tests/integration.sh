@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ABOUTME: Installs Pkgly into local kind and verifies Kubernetes workloads become ready.
-# ABOUTME: Uses default namespace and chart-bundled PostgreSQL dependency.
+# ABOUTME: Exercises the bundled database and connects a second release to it as an external database.
 set -euo pipefail
 
 chart_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,15 +22,20 @@ helm upgrade --install "$release" "$chart_dir" \
 
 kubectl rollout status "deployment/$release" --namespace default --timeout="$timeout"
 kubectl rollout status "statefulset/$release-postgresql" --namespace default --timeout="$timeout"
-kubectl get pod --namespace default \
-  --selector "app.kubernetes.io/instance=$release" \
-  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}' |
-  awk '$2 != "Running" { exit 1 }'
+test "$(kubectl exec --namespace default "$release-postgresql-0" -- \
+  env PGPASSWORD=pkgly psql -h "$release-postgresql" -U pkgly -d pkgly -tAc \
+  'SELECT rolsuper FROM pg_roles WHERE rolname = current_user;')" = "f"
+if [ "$(kubectl get pod --namespace default \
+  --selector "app.kubernetes.io/instance=$release,app.kubernetes.io/name=pkgly" \
+  -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" != "0" ]; then
+  echo "Pkgly must start without restarting while the bundled database initializes" >&2
+  exit 1
+fi
 
 kubectl delete secret "$external_database_secret" --namespace default --ignore-not-found
 kubectl create secret generic "$external_database_secret" \
   --namespace default \
-  --from-literal=password=pkgly
+  --from-literal=db-password=pkgly
 
 helm upgrade --install "$external_release" "$chart_dir" \
   --namespace default \
@@ -44,6 +49,7 @@ helm upgrade --install "$external_release" "$chart_dir" \
   --set externalDatabase.database=pkgly \
   --set externalDatabase.secretRef.enabled=true \
   --set externalDatabase.secretRef.name="$external_database_secret" \
+  --set externalDatabase.secretRef.passwordKey=db-password \
   --wait \
   --timeout "$timeout"
 

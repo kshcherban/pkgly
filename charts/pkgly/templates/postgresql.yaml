@@ -1,0 +1,116 @@
+# ABOUTME: Deploys the optional single-instance PostgreSQL database for Pkgly.
+# ABOUTME: Configures database credentials, the internal service, and persistent storage.
+{{- if .Values.postgresql.enabled }}
+{{- $postgresql := .Values.postgresql }}
+{{- $name := include "pkgly-chart.postgresqlName" . }}
+{{- $selector := dict "app.kubernetes.io/name" "postgresql" "app.kubernetes.io/instance" .Release.Name }}
+{{- if not $postgresql.auth.existingSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+type: Opaque
+stringData:
+  password: {{ required "postgresql.auth.password is required when no existing Secret is configured" $postgresql.auth.password | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  clusterIP: None
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+data:
+  init-pkgly.sql: |
+    \getenv username PKGLY_POSTGRES_USER
+    \getenv password POSTGRES_PASSWORD
+    \getenv dbname POSTGRES_DB
+    SELECT current_user <> :'username' AS create_app_role \gset
+    \if :create_app_role
+      ALTER ROLE postgres PASSWORD NULL;
+      CREATE ROLE :"username" LOGIN PASSWORD :'password';
+      ALTER DATABASE :"dbname" OWNER TO :"username";
+    \endif
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $selector | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $selector | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgresql
+          image: "{{ $postgresql.image.repository }}:{{ $postgresql.image.tag }}"
+          imagePullPolicy: {{ $postgresql.image.pullPolicy }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: {{ $postgresql.auth.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default $name $postgresql.auth.existingSecret }}
+                  key: password
+            - name: PKGLY_POSTGRES_USER
+              value: {{ $postgresql.auth.username | quote }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "$(PKGLY_POSTGRES_USER)", "-d", "$(POSTGRES_DB)"]
+          resources:
+            {{- toYaml $postgresql.primary.resources | nindent 12 }}
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: {{ $name }}
+        {{- if not $postgresql.primary.persistence.enabled }}
+        - name: pgdata
+          emptyDir: {}
+        {{- end }}
+  {{- with $postgresql.primary.persistence }}
+  {{- if .enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes:
+          {{- toYaml .accessModes | nindent 10 }}
+        resources:
+          requests:
+            storage: {{ .size | quote }}
+        {{- if .storageClass }}
+        storageClassName: {{ ternary "" .storageClass (eq .storageClass "-") | quote }}
+        {{- end }}
+  {{- end }}
+  {{- end }}
+{{- end }}

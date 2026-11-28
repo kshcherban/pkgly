@@ -1,3 +1,5 @@
+{{/* ABOUTME: Defines shared names and labels for Pkgly Helm resources.
+ABOUTME: Keeps resource references and selectors consistent across templates. */}}
 {{/*
 Expand the name of the chart.
 */}}
@@ -21,6 +23,11 @@ If release name contains chart name it will be used as a full name.
 {{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{/* Reserve space for the PostgreSQL suffix and the StatefulSet pod ordinal. */}}
+{{- define "pkgly-chart.postgresqlName" -}}
+{{- printf "%s-postgresql" (include "pkgly-chart.fullname" . | trunc 50 | trimSuffix "-") -}}
 {{- end }}
 
 {{/*
@@ -59,11 +66,4 @@ Create the name of the service account to use
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
-{{- end }}
-
-{{/*
-Return the proper Docker Image Registry Secret Names
-*/}}
-{{- define "pkgly-chart.imagePullSecrets" -}}
-{{- include "common.images.pullSecrets" (dict "images" (list .Values.image) "global" .Values.global) -}}
 {{- end }}

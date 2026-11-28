@@ -10,6 +10,8 @@
 .hg/
 .hgignore
 .svn/
+# Exclude downloaded subcharts left by older versions of this chart.
+charts/
 # Common backup files
 *.swp
 *.bak
