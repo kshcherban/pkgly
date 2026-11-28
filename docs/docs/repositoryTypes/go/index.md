@@ -80,6 +80,10 @@ go get github.com/gin-gonic/gin@v1.9.1
 go mod download
 ```
 
+Go clients automatically escape uppercase letters in module paths and versions
+when using `GOPROXY`. Hosted and proxy repositories support this encoding. Use
+the original spelling of the module path and version when publishing.
+
 ### Clear Go Module Cache
 ```bash
 go clean -modcache

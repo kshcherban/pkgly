@@ -1,4 +1,4 @@
-module pkgly.test/test-module
+module pkgly.test/Test-Module
 
 go 1.21
 
