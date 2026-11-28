@@ -1,4 +1,4 @@
-# ABOUTME: Populates the integration runner cache on main so every PR can restore it.
+# ABOUTME: Publishes the smoke-tested integration runner from main for reuse by PRs.
 # ABOUTME: Refreshes package tools weekly and validates the resulting integration image.
 name: Test runner cache
 
@@ -7,8 +7,7 @@ on:
     branches:
       - main
     paths:
-      - tests/docker/Dockerfile.test-runner
-      - tests/docker/test-runner.sh
+      - tests/docker/**
       - tests/fixtures/python/**
       - .github/workflows/test-runner-cache.yml
   schedule:
@@ -17,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: test-runner-cache-${{ github.ref }}
@@ -39,11 +39,20 @@ jobs:
           load: true
           pull: true
           no-cache: ${{ github.event_name == 'schedule' }}
-          cache-from: type=gha,scope=test-runner
-          cache-to: type=gha,scope=test-runner,mode=max
       - name: Check test-runner tools
         run: |
           docker run --rm \
             -v "$PWD/tests/docker/test-runner.sh:/test-runner.sh:ro" \
             -v "$PWD/tests/fixtures:/fixtures:ro" \
             pkgly-test-runner:ci bash /test-runner.sh
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image
+        run: |
+          runner="ghcr.io/${GITHUB_REPOSITORY,,}:test-runner-$(git rev-parse HEAD:tests/docker)"
+          docker tag pkgly-test-runner:ci "$runner"
+          docker push "$runner"

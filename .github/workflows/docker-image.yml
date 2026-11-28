@@ -68,37 +68,20 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
-  extract-binaries:
-    name: Extract pkgly binary (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-
-    steps:
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract binary from image
+      - name: Extract Linux release binaries
         run: |
           set -euo pipefail
           image="${IMAGE_NAME,,}:latest-${GITHUB_SHA}-${{ matrix.arch }}"
           binary="pkgly-linux-${{ matrix.arch }}-${GITHUB_SHA}"
+          cli="pkglyctl-linux-${{ matrix.arch }}-${GITHUB_SHA}"
           docker pull "$image"
           container_id="$(docker create "$image")"
           docker cp "$container_id:/app/pkgly" "$binary"
-          docker rm "$container_id"
-          chmod 755 "$binary"
+          docker cp "$container_id:/app/pkglyctl" "$cli"
+          docker rm -v "$container_id"
+          chmod 755 "$binary" "$cli"
+          strip "$cli"
+          "./$cli" --help > /dev/null
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
@@ -108,22 +91,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Upload Linux CLI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: pkglyctl-linux-${{ matrix.arch }}-${{ github.sha }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
   pkglyctl:
-    name: Build pkglyctl ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-amd64
-            runner: ubuntu-24.04
-            binary: pkglyctl-linux-amd64
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-            binary: pkglyctl-linux-arm64
-          - target: macos-arm64
-            runner: macos-15
-            binary: pkglyctl-macos-arm64
+    name: Build pkglyctl macos-arm64
+    runs-on: macos-15
 
     steps:
       - name: Check out repository
@@ -143,13 +121,13 @@ jobs:
         run: |
           set -euo pipefail
           strip target/release/pkglyctl
-          cp target/release/pkglyctl "${{ matrix.binary }}-${GITHUB_SHA}"
-          chmod 755 "${{ matrix.binary }}-${GITHUB_SHA}"
+          cp target/release/pkglyctl "pkglyctl-macos-arm64-${GITHUB_SHA}"
+          chmod 755 "pkglyctl-macos-arm64-${GITHUB_SHA}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ matrix.binary }}-${{ github.sha }}
+          path: pkglyctl-macos-arm64-${{ github.sha }}
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -158,7 +136,7 @@ jobs:
     name: Publish multi-platform manifest
     runs-on: ubuntu-24.04
     needs:
-      - extract-binaries
+      - build
       - pkglyctl
 
     steps:
