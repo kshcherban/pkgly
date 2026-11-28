@@ -6,7 +6,7 @@ This Helm chart deploys Pkgly, a universal artifact repository supporting Docker
 
 - **Multi-protocol support**: HTTP, OCI, and native package manager protocols
 - **Repository types**: Docker, Go proxy, Maven, NPM, PHP Composer, Python PyPI, Helm charts
-- **Database**: PostgreSQL (included as dependency)
+- **Database**: Bundled PostgreSQL 18 or an external PostgreSQL server
 - **Tracing**: OpenTelemetry export to an operator-managed collector
 - **Storage**: Local filesystem (with PVC support)
 - **Security**: Security contexts, resource limits, health checks
@@ -20,16 +20,10 @@ This Helm chart deploys Pkgly, a universal artifact repository supporting Docker
 
 ## Installing the Chart
 
-Add the repository and install the chart:
+Install Pkgly and its bundled database in one release. The chart has no Helm dependencies or operator prerequisite.
 
 ```bash
-# Install dependencies
-helm repo add bitnami https://charts.bitnami.com/bitnami
-helm repo update
-
-# Install the chart
-helm dependency build ./charts/pkgly
-helm install my-pkgly ./charts/pkgly
+helm install my-pkgly ./charts/pkgly --wait
 ```
 
 ## Uninstalling the Chart
@@ -45,12 +39,15 @@ See `values.yaml` for configuration options. The following table shows the confi
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `replicaCount` | Number of Pkgly replicas | `1` |
-| `image.repository` | Container image repository | `ghcr.io/pkgly/pkgly` |
+| `image.repository` | Container image repository | `ghcr.io/kshcherban/pkgly` |
 | `image.tag` | Container image tag | `latest` |
 | `service.type` | Kubernetes service type | `ClusterIP` |
 | `service.port` | Service port | `6742` |
 | `ingress.enabled` | Enable ingress | `false` |
-| `postgresql.enabled` | Deploy PostgreSQL | `true` |
+| `postgresql.enabled` | Deploy bundled PostgreSQL | `true` |
+| `postgresql.image.tag` | Docker Official PostgreSQL 18 image tag | `18-alpine` |
+| `postgresql.auth.existingSecret` | Use a Secret with a `password` key for the bundled database | `""` |
+| `postgresql.primary.persistence.size` | Bundled database storage size | `8Gi` |
 | `opentelemetry.endpoint` | Operator-managed OTLP collector endpoint | `http://otel-collector.observability.svc:4317` |
 | `persistence.enabled` | Enable persistent storage | `true` |
 | `persistence.size` | Storage size | `10Gi` |
@@ -93,17 +90,17 @@ postgresql:
 
 The chart uses a PersistentVolumeClaim for repository data, sessions, staging files, and extracted frontend assets. The PVC is created by default and uses the default storage class. Helm upgrades and pod restarts reuse the same claim.
 
-The bundled PostgreSQL dependency also enables its own PersistentVolumeClaim by default.
+The bundled PostgreSQL StatefulSet uses its own PersistentVolumeClaim and the default storage class. Set `postgresql.primary.persistence.storageClass` to choose a different class. Set `postgresql.primary.persistence.enabled=false` for disposable installs where PostgreSQL data can be lost when its pod is replaced.
 
 The liveness probe calls `GET /health`. Pkgly exposes this endpoint after application startup and database initialization complete.
 
 ## Database
 
-By default, the chart deploys PostgreSQL as a dependency. You can disable it and use an external database:
+The chart deploys one PostgreSQL 18 instance by default. Set `postgresql.auth.existingSecret` to a Secret in the release namespace with a `password` key to supply a password for a fresh database. On an initialized volume, changing the Secret or value also requires changing the role password in PostgreSQL.
 
 ### External Database with Secret
 
-Disable the bundled dependency and provide connection fields. Use a Kubernetes Secret for the password:
+Disable bundled PostgreSQL and provide connection fields. Use a Kubernetes Secret for the password:
 
 ```yaml
 postgresql:
@@ -142,6 +139,10 @@ externalDatabase:
   secretRef:
     enabled: false
 ```
+
+### Upgrading from the Bitnami subchart
+
+Chart version 0.6.0 changes the bundled PostgreSQL image and volume layout. Before upgrading an installation that uses Bitnami, stop writes and take a logical PostgreSQL backup. Restore it into an external PostgreSQL instance, then upgrade Pkgly with `postgresql.enabled=false` and the external connection settings above. To keep a bundled database, install the chart as a separate release, restore the database into its PostgreSQL instance, and migrate Pkgly's application data before switching traffic. Keep the original database and volumes until you verify the restore. Avoid forcing a Helm upgrade over the Bitnami StatefulSet.
 
 ## Security Configuration
 

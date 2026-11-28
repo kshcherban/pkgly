@@ -9,8 +9,10 @@ rendered_external="$(mktemp)"
 rendered_external_secret="$(mktemp)"
 trap 'rm -f "$rendered_default" "$rendered_external" "$rendered_external_secret"' EXIT
 
-helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
-helm dependency build --skip-refresh "$chart_dir"
+if helm show chart "$chart_dir" | grep -q '^dependencies:'; then
+  echo "Pkgly must install without chart dependencies" >&2
+  exit 1
+fi
 helm lint "$chart_dir"
 helm template pkgly "$chart_dir" --namespace default >"$rendered_default"
 helm template pkgly "$chart_dir" \
@@ -33,15 +35,12 @@ helm template pkgly "$chart_dir" \
   --set externalDatabase.secretRef.name=database-secret \
   >"$rendered_external_secret"
 
-if grep -Eq '(^|[[:space:]])jaeger([:.]|$)' "$chart_dir/Chart.yaml" "$chart_dir/Chart.lock"; then
-  echo "Jaeger must not be a chart dependency" >&2
-  exit 1
-fi
-
-if grep -q 'name: pkgly-postgresql' "$rendered_external"; then
-  echo "PostgreSQL resources rendered while postgresql.enabled=false" >&2
-  exit 1
-fi
+for rendered in "$rendered_external" "$rendered_external_secret"; do
+  if grep -Eq '^kind: StatefulSet$|^  name: pkgly-postgresql$' "$rendered"; then
+    echo "PostgreSQL resources rendered while postgresql.enabled=false" >&2
+    exit 1
+  fi
+done
 
 grep -q 'host = "postgres.example.internal"' "$rendered_external"
 grep -q 'endpoint = "http://otel-collector.observability.svc:4317"' "$rendered_external"
@@ -53,11 +52,24 @@ if grep -q '\${DB_PASSWORD}' "$rendered_external_secret"; then
 fi
 grep -q 'kind: StatefulSet' "$rendered_default"
 grep -q 'name: pkgly-postgresql' "$rendered_default"
+grep -q 'image: "docker.io/library/postgres:18-alpine"' "$rendered_default"
+if ! grep -q 'image: "ghcr.io/kshcherban/pkgly:latest"' "$rendered_default"; then
+  echo "A default install must use the published Pkgly image" >&2
+  exit 1
+fi
 grep -q 'claimName: pkgly-data' "$rendered_default"
 grep -q 'name: PKGLY_DATABASE_PASSWORD' "$rendered_default"
 grep -A1 '^  strategy:' "$rendered_default" | grep -q 'type: Recreate'
 grep -A4 'livenessProbe:' "$rendered_default" | grep -q 'path: /health'
 grep -A4 'livenessProbe:' "$rendered_default" | grep -q 'port: http'
 grep -A5 'readinessProbe:' "$rendered_default" | grep -q 'tcpSocket:'
+
+postgres_name="$(helm template pkgly "$chart_dir" --show-only templates/postgresql.yaml \
+  --set fullnameOverride=pkgly-installation-with-a-long-custom-deployment-name-for-verify |
+  awk '/^kind: StatefulSet$/ { statefulset = 1 } statefulset && /^  name:/ { print $2; exit }')"
+if [ -z "$postgres_name" ] || [ "${#postgres_name}" -gt 61 ]; then
+  echo "The PostgreSQL StatefulSet name must allow its pod hostname to include the ordinal" >&2
+  exit 1
+fi
 
 echo "Helm chart unit tests passed"

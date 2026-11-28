@@ -101,22 +101,28 @@ The chart uses `GET /health` as the Pkgly liveness probe. The endpoint becomes a
 - Kubernetes cluster
 - Helm 3
 - `kubectl` configured for the target cluster
+- A default StorageClass for Pkgly and bundled PostgreSQL volumes
 
 ### Install
 
 ```bash
 git clone https://github.com/kshcherban/pkgly.git
 cd pkgly
-helm dependency build charts/pkgly
-helm install pkgly ./charts/pkgly --namespace pkgly --create-namespace
+helm install pkgly ./charts/pkgly --namespace pkgly --create-namespace --wait
 ```
 
 The default chart configuration:
 
 - deploys Pkgly as a single replica
-- deploys PostgreSQL through the Bitnami chart dependency
-- creates a persistent volume claim for `/data`
+- deploys an instance of the Docker Official PostgreSQL 18 image as a StatefulSet
+- creates separate persistent volume claims for PostgreSQL and Pkgly's `/data`
 - exposes Pkgly on port `6742` with a `ClusterIP` service
+
+### External PostgreSQL
+
+Set `postgresql.enabled=false` to connect to an existing database. Set `externalDatabase.host`, `port`, `user`, and `database` to match that instance. Set `externalDatabase.secretRef.enabled=true` and provide the Secret name and password key under `externalDatabase.secretRef`. The Secret must be in the Pkgly namespace.
+
+If upgrading a release that used bundled Bitnami PostgreSQL, take a logical backup and restore it into the target database before upgrading. Chart version 0.6.0 uses a different storage layout for bundled PostgreSQL.
 
 ### Access the UI
 

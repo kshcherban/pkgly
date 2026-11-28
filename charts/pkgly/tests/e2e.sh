@@ -25,28 +25,28 @@ wait_for_workloads() {
   kubectl rollout status "statefulset/$release-postgresql" --namespace default --timeout="$timeout"
 }
 
-kubectl exec --namespace default "$(app_pod)" -- \
+kubectl exec --namespace default "$(app_pod)" --container pkgly -- \
   sh -c "printf '%s' '$marker' > /data/helm-persistence-marker"
 kubectl exec --namespace default "$(postgres_pod)" -- \
-  env PGPASSWORD=pkgly psql -U pkgly -d pkgly -v ON_ERROR_STOP=1 \
+  env PGPASSWORD=pkgly psql -h "$release-postgresql" -U pkgly -d pkgly -v ON_ERROR_STOP=1 \
   -c "CREATE TABLE IF NOT EXISTS helm_persistence_test (value text PRIMARY KEY);" \
   -c "INSERT INTO helm_persistence_test (value) VALUES ('$marker');"
 
 kubectl delete pod --namespace default "$(app_pod)" "$(postgres_pod)" --wait=false
 wait_for_workloads
 
-test "$(kubectl exec --namespace default "$(app_pod)" -- cat /data/helm-persistence-marker)" = "$marker"
+test "$(kubectl exec --namespace default "$(app_pod)" --container pkgly -- cat /data/helm-persistence-marker)" = "$marker"
 kubectl exec --namespace default "$(postgres_pod)" -- \
-  env PGPASSWORD=pkgly psql -U pkgly -d pkgly -tAc \
+  env PGPASSWORD=pkgly psql -h "$release-postgresql" -U pkgly -d pkgly -tAc \
   "SELECT value FROM helm_persistence_test WHERE value = '$marker';" |
   grep -qx "$marker"
 
 helm upgrade "$release" "$chart_dir" --namespace default --reuse-values --wait --timeout "$timeout"
 wait_for_workloads
 
-test "$(kubectl exec --namespace default "$(app_pod)" -- cat /data/helm-persistence-marker)" = "$marker"
+test "$(kubectl exec --namespace default "$(app_pod)" --container pkgly -- cat /data/helm-persistence-marker)" = "$marker"
 kubectl exec --namespace default "$(postgres_pod)" -- \
-  env PGPASSWORD=pkgly psql -U pkgly -d pkgly -tAc \
+  env PGPASSWORD=pkgly psql -h "$release-postgresql" -U pkgly -d pkgly -tAc \
   "SELECT value FROM helm_persistence_test WHERE value = '$marker';" |
   grep -qx "$marker"
 
