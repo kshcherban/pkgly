@@ -12,7 +12,7 @@ Requires Bash, curl, Docker Engine, and Docker Compose v2 on Linux or macOS. Doc
 curl -fsSL https://pkgly.dev/install.sh | bash
 ```
 
-The installer writes `compose.yaml`, `config.toml`, and `.env` into `./pkgly`, generates a random database password, starts the release image from GHCR with PostgreSQL 17, and waits for `/health`. It does not require a source checkout, Rust, Node.js, S3, or sudo. The default image tag is `v0.1.2`; Linux amd64 and arm64 images are available.
+The installer writes `compose.yaml`, `config.toml`, and `.env` into `./pkgly`, generates a random database password, starts the release image from GHCR with PostgreSQL 17, and waits for `/health`. It does not require a source checkout, Rust, Node.js, S3, or sudo. The default image tag is `v0.1.3`; Linux amd64 and arm64 images are available.
 
 Open `http://localhost:8000/admin/install` and create the first administrator. Sign in, create a **Local** storage using `/data/storages`, and create a repository for your package format. Follow its setup instructions to publish or download your first package. The installer never creates a default administrator or seeds test data.
 
@@ -20,7 +20,7 @@ Open `http://localhost:8000/admin/install` and create the first administrator. S
 
 ```bash
 curl -fsSL https://pkgly.dev/install.sh -o install.sh
-bash install.sh --dir ./my-registry --port 8080 --version v0.1.2 --no-start
+bash install.sh --dir ./my-registry --port 8080 --version v0.1.3 --no-start
 cd my-registry
 # Review compose.yaml and config.toml before starting:
 docker compose up --detach

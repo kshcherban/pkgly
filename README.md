@@ -30,7 +30,7 @@ cd pkgly
 docker compose up --detach
 ```
 
-Use `--dir PATH`, `--port PORT`, or `--version v0.1.2` to customize a fresh installation. Re-running the installer preserves existing settings. From a checkout, run `bash install.sh --dir ../pkgly-instance` to keep deployment files outside the source tree.
+Use `--dir PATH`, `--port PORT`, or `--version v0.1.3` to customize a fresh installation. Re-running the installer preserves existing settings. From a checkout, run `bash install.sh --dir ../pkgly-instance` to keep deployment files outside the source tree.
 
 [Installation, upgrades, and manual Compose / Kubernetes setup](docs/docs/quickstart.md).
 
