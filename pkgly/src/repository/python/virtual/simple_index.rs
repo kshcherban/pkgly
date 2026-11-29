@@ -1,3 +1,8 @@
+// ABOUTME: Parses and merges Python Simple API project indexes.
+// ABOUTME: Preserves installer metadata and resolves artifact URLs for virtual repositories.
+use axum::body::Body;
+use bytes::{Buf, BytesMut};
+use futures::TryStreamExt;
 use regex::Regex;
 use std::sync::LazyLock;
 use url::Url;
@@ -9,60 +14,102 @@ pub struct SimpleIndexLink {
     pub href: String,
     pub text: String,
     pub requires_python: Option<String>,
+    pub yanked: Option<String>,
 }
 
 static ANCHOR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<a\s+([^>]+)>([^<]*)</a>"#)
+    Regex::new(r#"(?is)<a\s+((?:"[^"]*"|'[^']*'|[^"'<>])+?)>([^<]*)</a>"#)
         .unwrap_or_else(|e| panic!("invalid anchor regex: {e}"))
 });
-static HREF_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\bhref\s*=\s*"([^"]+)""#)
-        .unwrap_or_else(|e| panic!("invalid href regex: {e}"))
+static ATTRIBUTE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?"#)
+        .unwrap_or_else(|e| panic!("invalid attribute regex: {e}"))
 });
-static REQUIRES_PY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\bdata-requires-python\s*=\s*"([^"]+)""#)
-        .unwrap_or_else(|e| panic!("invalid requires-python regex: {e}"))
+static ANCHOR_END_REGEX: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(r"(?i)</a>").unwrap_or_else(|e| panic!("invalid end tag regex: {e}"))
 });
 
-pub fn parse_simple_index_links(html: &str) -> Vec<SimpleIndexLink> {
+// The merge and its cache still retain the resulting links and rendered index in memory.
+const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SimpleIndexError {
+    #[error("could not read index body: {0}")]
+    Body(#[from] axum::Error),
+    #[error("index body is not UTF-8: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("index body exceeds {MAX_INDEX_BYTES} bytes")]
+    TooLarge,
+}
+
+pub(super) async fn read_simple_index_links(
+    body: Body,
+) -> Result<Vec<SimpleIndexLink>, SimpleIndexError> {
+    let mut stream = body.into_data_stream();
+    let mut pending = BytesMut::new();
     let mut links = Vec::new();
-    for caps in ANCHOR_REGEX.captures_iter(html) {
-        let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
-        let text = caps
-            .get(2)
-            .map(|m| html_unescape_basic(m.as_str().trim()))
-            .unwrap_or_default();
+    let mut total_bytes = 0;
+    while let Some(chunk) = stream.try_next().await? {
+        total_bytes += chunk.len();
+        if total_bytes > MAX_INDEX_BYTES {
+            return Err(SimpleIndexError::TooLarge);
+        }
 
-        let Some(href) = HREF_REGEX
-            .captures(attrs)
-            .and_then(|m| m.get(1))
-            .map(|m| html_unescape_basic(m.as_str().trim()))
-        else {
+        let search_start = pending.len().saturating_sub(3);
+        pending.extend_from_slice(&chunk);
+        let Some(end) = ANCHOR_END_REGEX.find_iter(&pending[search_start..]).last() else {
             continue;
         };
-
-        let requires_python = REQUIRES_PY_REGEX
-            .captures(attrs)
-            .and_then(|m| m.get(1))
-            .map(|m| html_unescape_basic(m.as_str().trim()));
-
-        links.push(SimpleIndexLink {
-            href,
-            text,
-            requires_python,
-        });
+        let html = std::str::from_utf8(&pending[..search_start + end.end()])?;
+        let consumed = parse_simple_index_links(html, &mut links);
+        pending.advance(consumed);
     }
-    links
+    parse_simple_index_links(std::str::from_utf8(&pending)?, &mut links);
+    Ok(links)
+}
+
+pub(super) fn parse_simple_index_links(html: &str, links: &mut Vec<SimpleIndexLink>) -> usize {
+    let mut consumed = 0;
+    for caps in ANCHOR_REGEX.captures_iter(html) {
+        let Some(anchor) = caps.get(0) else { continue };
+        consumed = anchor.end();
+        let (_, [attributes, text]) = caps.extract();
+        let mut href = None;
+        let mut requires_python = None;
+        let mut yanked = None;
+        for attr in ATTRIBUTE_REGEX.captures_iter(attributes) {
+            let name = &attr[1];
+            let value = (2..=4)
+                .find_map(|index| attr.get(index))
+                .map_or("", |m| m.as_str());
+            if name.eq_ignore_ascii_case("href") && !value.trim().is_empty() {
+                href = Some(html_unescape_basic(value.trim()));
+            } else if name.eq_ignore_ascii_case("data-requires-python") && !value.trim().is_empty()
+            {
+                requires_python = Some(html_unescape_basic(value.trim()));
+            } else if name.eq_ignore_ascii_case("data-yanked") {
+                yanked = Some(html_unescape_basic(value));
+            }
+        }
+        if let Some(href) = href {
+            links.push(SimpleIndexLink {
+                href,
+                text: html_unescape_basic(text.trim()),
+                requires_python,
+                yanked,
+            });
+        }
+    }
+    consumed
 }
 
 fn html_unescape_basic(input: &str) -> String {
-    let mut out = input.replace("&amp;", "&");
-    out = out.replace("&lt;", "<");
+    let mut out = input.replace("&lt;", "<");
     out = out.replace("&gt;", ">");
     out = out.replace("&quot;", "\"");
     out = out.replace("&#x27;", "'");
     out = out.replace("&#39;", "'");
-    out
+    out.replace("&amp;", "&")
 }
 
 /// Merge member package links into a simple index with relative links resolved
@@ -119,6 +166,11 @@ pub fn build_simple_index_html(
             if let Some(rp) = link.requires_python.as_deref() {
                 body.push_str(" data-requires-python=\"");
                 body.push_str(&html_escape(rp));
+                body.push('"');
+            }
+            if let Some(reason) = link.yanked.as_deref() {
+                body.push_str(" data-yanked=\"");
+                body.push_str(&html_escape(reason));
                 body.push('"');
             }
             body.push('>');

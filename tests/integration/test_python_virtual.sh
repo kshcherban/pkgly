@@ -1,4 +1,6 @@
 #!/bin/bash
+# ABOUTME: Exercises hosted and proxied Python packages through a virtual repository.
+# ABOUTME: Verifies merged indexes, downloads, and publish forwarding with real clients.
 # Python Virtual Repository integration tests
 # Tests Python virtual repositories end-to-end (merge semantics, proxy compatibility, publish forwarding)
 
@@ -560,6 +562,106 @@ install_from_virtual_index "canonical" \
 install_from_virtual_index "direct" \
     "/${PYTHON_VIRTUAL_REPO}" "requests==2.31.0" "" "venv-proxy-direct"
 
+print_test "Virtual: GET and HEAD return 404 for an absent project"
+ABSENT_URL="${PKGLY_URL}/repositories/${PYTHON_VIRTUAL_REPO}/simple/${PACKAGE_NAME}-absent/"
+GET_STATUS=$(get_http_status "$ABSENT_URL")
+HEAD_STATUS=$(get_http_status "$ABSENT_URL" -I)
+if [[ "$GET_STATUS" == 404 && "$HEAD_STATUS" == 404 ]]; then
+    pass
+else
+    fail "Expected GET and HEAD 404, got GET ${GET_STATUS} and HEAD ${HEAD_STATUS}"
+fi
+
+print_test "Virtual: the large NumPy index survives a cold read and the cache"
+NUMPY_INDEX_URL="${PKGLY_URL}/repositories/${PYTHON_VIRTUAL_REPO}/simple/numpy/"
+if run_cmd curl -fsS "$NUMPY_INDEX_URL" -o "${WORKSPACE}/numpy-cold.html" &&
+    run_cmd curl -fsS "$NUMPY_INDEX_URL" -o "${WORKSPACE}/numpy-warm.html" &&
+    run_cmd cmp "${WORKSPACE}/numpy-cold.html" "${WORKSPACE}/numpy-warm.html" &&
+    run_cmd curl -fsS "${PKGLY_URL}/repositories/${PYTHON_PROXY_REPO}/simple/numpy/" \
+        -o "${WORKSPACE}/numpy-proxy.html" &&
+    python3 - "${WORKSPACE}/numpy-proxy.html" "${WORKSPACE}/numpy-cold.html" <<'PY'
+from html.parser import HTMLParser
+from pathlib import Path
+import sys
+
+class Index(HTMLParser):
+    def __init__(self, path):
+        super().__init__()
+        self.files = {}
+        self.feed(Path(path).read_text())
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            attrs = dict(attrs)
+            filename = attrs["href"].rsplit("/", 1)[-1].split("#", 1)[0]
+            self.files[filename] = attrs.get("data-yanked")
+
+proxy, virtual = (Index(path) for path in sys.argv[1:])
+assert proxy.files, "Expected files in the upstream PyPI index"
+assert proxy.files == virtual.files, "The virtual index lost files or withdrawal metadata"
+PY
+then
+    pass
+else
+    fail "Failed to fetch identical cold and warm NumPy indexes"
+fi
+
+print_test "Virtual: pip installs a hosted wheel and a NumPy wheel from one index"
+MIXED_VENV="${WORKSPACE}/mixed-venv"
+NUMPY_VERSION="2.2.6"
+MIXED_INDEX="${PKGLY_URL}/repositories/${PYTHON_VIRTUAL_REPO}/simple"
+if run_cmd python3 -m venv "$MIXED_VENV" &&
+    run_cmd env PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL= PIP_FIND_LINKS= PIP_NO_INDEX= \
+        "${MIXED_VENV}/bin/python" -m pip install --no-cache-dir --disable-pip-version-check \
+        --no-deps --only-binary=:all: --trusted-host=pkgly --index-url="$MIXED_INDEX" \
+        --report "${WORKSPACE}/mixed-report.json" "${PACKAGE_NAME}==${VERSION_1}" "numpy==${NUMPY_VERSION}" &&
+    run_cmd jq -e --arg hosted "$PACKAGE_NAME" --arg hosted_version "$VERSION_1" \
+        --arg numpy_version "$NUMPY_VERSION" --arg prefix "${MIXED_INDEX%/simple}/" '
+        .install | length == 2 and
+        any(.[]; .metadata.name == $hosted and .metadata.version == $hosted_version) and
+        any(.[]; .metadata.name == "numpy" and .metadata.version == $numpy_version) and
+        all(.[]; .download_info.url | startswith($prefix))
+        ' "${WORKSPACE}/mixed-report.json"; then
+    pass
+else
+    fail "pip did not install both expected wheels through the virtual repository"
+fi
+
+print_test "Virtual: an unavailable proxy yields 502 for a miss and still serves hosted files"
+OUTAGE_PROXY="python-outage-proxy-${RUN_ID}"
+OUTAGE_VIRTUAL="python-outage-virtual-${RUN_ID}"
+OUTAGE_URL="${PKGLY_URL}/repositories/${TEST_STORAGE}/${OUTAGE_VIRTUAL}/simple"
+if api_post "/api/repository/new/python" -H "Content-Type: application/json" -d "{
+    \"name\": \"${OUTAGE_PROXY}\",
+    \"storage_name\": \"${STORAGE_NAME}\",
+    \"configs\": {
+        \"python\": {\"type\": \"Proxy\", \"config\": {\"routes\": [{\"url\": \"https://pkgly-unavailable.invalid/simple\"}]}},
+        \"auth\": {\"enabled\": false}
+    }
+}" >/dev/null &&
+    api_post "/api/repository/new/python" -H "Content-Type: application/json" -d "{
+    \"name\": \"${OUTAGE_VIRTUAL}\",
+    \"storage_name\": \"${STORAGE_NAME}\",
+    \"configs\": {
+        \"python\": {\"type\": \"Virtual\", \"config\": {\"cache_ttl_seconds\": 3600, \"member_repositories\": [
+            {\"repository_name\": \"python-hosted\", \"priority\": 1, \"enabled\": true},
+            {\"repository_name\": \"${OUTAGE_PROXY}\", \"priority\": 2, \"enabled\": true}
+        ]}},
+        \"auth\": {\"enabled\": false}
+    }
+}" >/dev/null &&
+    api_get "/repositories/${TEST_STORAGE}/${OUTAGE_VIRTUAL}/simple/${PACKAGE_NAME}/" > "${WORKSPACE}/partial.html" &&
+    run_cmd grep -Fq "$VERSION_1" "${WORKSPACE}/partial.html"; then
+    OUTAGE_STATUS=$(get_http_status "${OUTAGE_URL}/${PACKAGE_NAME}-absent/" -H "$(get_auth_header)")
+    if [[ "$OUTAGE_STATUS" == 502 ]]; then
+        pass
+    else
+        fail "Expected 502 for an unresolved project during the outage, got ${OUTAGE_STATUS}"
+    fi
+else
+    fail "Could not serve a hosted index while its sibling proxy was unavailable"
+fi
+
 print_test "Virtual: publish forwards to hosted publish target"
 cd "$WORKSPACE/test-pkg"
 sed -i "s/version='${VERSION_2}'/version='${VERSION_3}'/" setup.py
@@ -592,6 +694,14 @@ if [ -s "$FORWARDED_INDEX_BODY" ] && grep -q "${VERSION_3}" "$FORWARDED_INDEX_BO
     pass
 else
     fail "Hosted publish target did not contain forwarded version"
+fi
+
+print_test "Virtual: an index served during an upstream outage is not cached"
+if api_get "/repositories/${TEST_STORAGE}/${OUTAGE_VIRTUAL}/simple/${PACKAGE_NAME}/" > "${WORKSPACE}/partial-after-publish.html" &&
+    run_cmd grep -Fq "$VERSION_3" "${WORKSPACE}/partial-after-publish.html"; then
+    pass
+else
+    fail "The next virtual response did not include the hosted release published during the outage"
 fi
 
 # Cleanup

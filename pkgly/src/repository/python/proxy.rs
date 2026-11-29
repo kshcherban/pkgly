@@ -1,3 +1,5 @@
+// ABOUTME: Proxies Python package indexes and caches distribution files.
+// ABOUTME: Streams upstream project indexes to virtual repositories for merging.
 use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
@@ -25,6 +27,10 @@ use super::{
     configs::{PythonProxyConfig, PythonProxyRoute, PythonRepositoryConfigType},
     utils::normalize_package_name,
 };
+
+/// Final upstream URL used to resolve links in a streamed project index.
+#[derive(Clone)]
+pub(super) struct UpstreamProjectIndex(pub Url);
 
 static DEFAULT_ROUTE: LazyLock<PythonProxyRoute> = LazyLock::new(|| PythonProxyRoute {
     url: ProxyURL::try_from(String::from("https://pypi.org/simple"))
@@ -238,6 +244,7 @@ impl PythonProxy {
         base_path: &str,
         query: Option<&str>,
         include_body: bool,
+        virtual_index: bool,
     ) -> Result<Option<RepoResponse>, PythonRepositoryError> {
         use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 
@@ -245,8 +252,10 @@ impl PythonProxy {
             let guard = self.routes();
             guard.clone()
         };
+        let mut upstream_failed = false;
         for route in routes.iter() {
             let Some(url) = build_url(&route.url, path.clone(), query) else {
+                upstream_failed = true;
                 continue;
             };
             if !include_body {
@@ -277,9 +286,44 @@ impl PythonProxy {
                 }
             }
 
-            match crate::utils::upstream::send(&self.0.client, self.0.client.get(url.clone())).await
-            {
+            let mut upstream_request = self.0.client.get(url.clone());
+            if virtual_index {
+                upstream_request = upstream_request.header(
+                    http::header::ACCEPT,
+                    "application/vnd.pypi.simple.v1+html, text/html",
+                );
+            }
+            match crate::utils::upstream::send(&self.0.client, upstream_request).await {
                 Ok(response) => {
+                    if virtual_index && response.status() == StatusCode::OK {
+                        let media_type = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.split(';').next())
+                            .map(str::trim);
+                        if media_type.is_none_or(|value| {
+                            value.eq_ignore_ascii_case("text/html")
+                                || value.eq_ignore_ascii_case("application/vnd.pypi.simple.v1+html")
+                        }) {
+                            let upstream = UpstreamProjectIndex(response.url().clone());
+                            let body = axum::body::Body::from_stream(response.bytes_stream());
+                            return Ok(Some(RepoResponse::Other(
+                                ResponseBuilder::ok().extension(upstream).body(body),
+                            )));
+                        }
+                        upstream_failed = true;
+                        warn!(
+                            ?media_type,
+                            "Unexpected media type for upstream Python project index"
+                        );
+                        continue;
+                    }
+                    if virtual_index && response.status() != StatusCode::NOT_FOUND {
+                        upstream_failed = true;
+                        warn!(status = %response.status(), "Failed to fetch upstream Python project index");
+                        continue;
+                    }
                     if response.status().is_success() {
                         if include_body {
                             let status = response.status();
@@ -329,9 +373,16 @@ impl PythonProxy {
                     );
                 }
                 Err(err) => {
+                    upstream_failed = true;
                     warn!(%url, error = %err, "Failed to reach python proxy upstream");
                 }
             }
+        }
+        if virtual_index && upstream_failed {
+            return Ok(Some(RepoResponse::basic_text_response(
+                StatusCode::BAD_GATEWAY,
+                "Upstream Python project index unavailable",
+            )));
         }
         Ok(None)
     }
@@ -417,11 +468,16 @@ impl Repository for PythonProxy {
             }
 
             let base_path = request_repository_base(&request.parts, this.base_repository_path());
+            let virtual_index = request
+                .parts
+                .extensions
+                .get::<VirtualRepositoryBasePath>()
+                .is_some();
             let path = request.path;
 
             if path.is_directory() {
                 if let Some(response) = this
-                    .proxy_passthrough(&path, &base_path, query.as_deref(), true)
+                    .proxy_passthrough(&path, &base_path, query.as_deref(), true, virtual_index)
                     .await?
                 {
                     return Ok(response);
@@ -456,7 +512,7 @@ impl Repository for PythonProxy {
             }
 
             if let Some(response) = this
-                .proxy_passthrough(&path, &base_path, query.as_deref(), true)
+                .proxy_passthrough(&path, &base_path, query.as_deref(), true, false)
                 .await?
             {
                 return Ok(response);
@@ -497,7 +553,7 @@ impl Repository for PythonProxy {
 
             if path.is_directory() {
                 if let Some(response) = this
-                    .proxy_passthrough(&path, &base_path, query.as_deref(), false)
+                    .proxy_passthrough(&path, &base_path, query.as_deref(), false, false)
                     .await?
                 {
                     return Ok(response);
@@ -548,7 +604,7 @@ impl Repository for PythonProxy {
             }
 
             if let Some(response) = this
-                .proxy_passthrough(&path, &base_path, query.as_deref(), false)
+                .proxy_passthrough(&path, &base_path, query.as_deref(), false, false)
                 .await?
             {
                 return Ok(response);
@@ -811,6 +867,15 @@ fn build_local_url(resolved: &Url, normalized_base: &str) -> String {
         path.push_str(fragment);
     }
     path
+}
+
+pub(super) fn rewrite_virtual_index_href(
+    href: &str,
+    repository_base: &str,
+    upstream: &Url,
+) -> Option<String> {
+    let resolved = resolve_upstream_link(href, upstream)?;
+    Some(build_local_url(&resolved, repository_base))
 }
 
 fn replace_absolute_urls(input: &str, normalized_base: &str, upstream_base: &Url) -> String {
