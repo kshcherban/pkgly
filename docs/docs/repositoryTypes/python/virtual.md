@@ -18,7 +18,11 @@ Virtual Python repositories let you present several hosted or proxy Python repos
 ## Simple index behavior
 - `GET /simple/`: lists packages from **hosted members only** (union).
 - `GET /simple/<package>/`: unions the link sets from all enabled members; duplicates are removed deterministically (higher priority wins).
-- Relative member links resolve under the virtual repository URL. Root-relative and absolute links retain their targets.
+- Merged file links preserve Python version requirements and withdrawal information (`data-yanked`).
+- Project index GET and HEAD requests return `404` when all queried members report that the project is absent. If an upstream lookup fails and no member supplies usable links, Pkgly returns `502`.
+- When an upstream lookup fails and another member supplies usable links, Pkgly serves the available links and skips caching that index so the next request can retry the failed member.
+- Pkgly reads member project indexes incrementally and treats a response larger than 32 MiB as a member failure.
+- Hosted relative links and links to PyPI artifacts resolve through the virtual repository URL.
 
 ## Configuration fields
 - **member_repositories**: array of members with:

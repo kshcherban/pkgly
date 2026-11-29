@@ -1,3 +1,5 @@
+// ABOUTME: Serves merged Python project indexes and resolves artifacts across members.
+// ABOUTME: Forwards publishes to the configured hosted repository.
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -5,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::body::to_bytes;
+use axum::body::Body;
 use http::{Method, Request, StatusCode, header::CONTENT_LENGTH, request::Parts};
 use nr_core::database::prelude::{
     DynEncodeType, FilterExpr, QueryTool, SQLOrder, SelectQueryBuilder, TableQuery, TableType,
@@ -29,7 +31,6 @@ use uuid::Uuid;
 
 use crate::{
     app::Pkgly,
-    error::OtherInternalError,
     repository::{
         DynRepository, RepoResponse, Repository, RepositoryAuthConfigType, RepositoryFactoryError,
         RepositoryRequest,
@@ -51,16 +52,15 @@ use crate::{
 use super::{
     PythonRepository, PythonRepositoryConfig, PythonRepositoryConfigType, PythonRepositoryError,
     VirtualRepositoryBasePath,
+    proxy::{UpstreamProjectIndex, rewrite_virtual_index_href},
     utils::{html_escape, normalize_package_name, redirect_to_trailing_slash},
 };
 
 mod simple_index;
-use simple_index::{build_simple_index_html, parse_simple_index_links};
+use simple_index::{build_simple_index_html, read_simple_index_links};
 
 #[cfg(test)]
 mod tests;
-
-const MAX_SIMPLE_INDEX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PythonVirtualRepository(pub(crate) Arc<PythonVirtualInner>);
@@ -381,7 +381,7 @@ impl PythonVirtualRepository {
         if matches!(method, Method::GET | Method::HEAD) {
             let cached = { self.0.simple_cache.write().get(cache_key) };
             if let Some(body) = cached {
-                return Ok(response_html(method, body));
+                return Ok(response_html(method, StatusCode::OK, body));
             }
         }
 
@@ -399,7 +399,7 @@ impl PythonVirtualRepository {
 
         let body = build_simple_root_html(&packages).into_bytes();
         self.0.simple_cache.write().put(cache_key, body.clone());
-        Ok(response_html(method, body))
+        Ok(response_html(method, StatusCode::OK, body))
     }
 
     async fn simple_package(
@@ -414,13 +414,17 @@ impl PythonVirtualRepository {
         if matches!(method, Method::GET | Method::HEAD) {
             let cached = { self.0.simple_cache.write().get(&cache_key) };
             if let Some(body) = cached {
-                return Ok(response_html(method, body));
+                return Ok(response_html(method, StatusCode::OK, body));
             }
         }
 
         let members = sorted_enabled_members(&self.current_members());
+        let repository_base = self.canonical_repository_base();
+        let artifact_base = format!("{repository_base}/");
         let mut merged = Vec::new();
         let mut auth_failure: Option<axum::response::Response> = None;
+        let mut member_error = None;
+        let mut upstream_failed = false;
 
         for member in members {
             let Some(DynRepository::Python(py_repo)) =
@@ -448,7 +452,7 @@ impl PythonVirtualRepository {
             let mut member_parts = clone_parts(&request.parts);
             member_parts
                 .extensions
-                .insert(VirtualRepositoryBasePath(self.canonical_repository_base()));
+                .insert(VirtualRepositoryBasePath(repository_base.clone()));
             let member_request = RepositoryRequest {
                 parts: member_parts,
                 body: RepositoryRequestBody::empty(),
@@ -461,10 +465,17 @@ impl PythonVirtualRepository {
                 trace,
             };
 
-            let member_response = Box::pin(py_repo.handle_get(member_request)).await?;
-
-            let RepoResponse::Other(resp) = member_response else {
-                continue;
+            let resp = match Box::pin(py_repo.handle_get(member_request)).await {
+                Ok(RepoResponse::Other(resp)) => resp,
+                Ok(_) => {
+                    upstream_failed = true;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(member = %member.repository_name, %error, "Failed to read Python virtual member index");
+                    member_error.get_or_insert(error);
+                    continue;
+                }
             };
 
             let status = resp.status();
@@ -478,42 +489,66 @@ impl PythonVirtualRepository {
                 continue;
             }
             if status != StatusCode::OK {
+                upstream_failed = true;
                 continue;
             }
 
-            let bytes = to_bytes(resp.into_body(), MAX_SIMPLE_INDEX_BYTES)
-                .await
-                .map_err(|err| {
-                    PythonRepositoryError::Other(Box::new(OtherInternalError::new(err)))
-                })?;
-            let body_str = std::str::from_utf8(&bytes).map_err(|err| {
-                PythonRepositoryError::Other(Box::new(OtherInternalError::new(err)))
-            })?;
-
-            let links = parse_simple_index_links(body_str);
-            if links.is_empty() {
-                continue;
+            let (mut parts, body) = resp.into_parts();
+            let mut links = match read_simple_index_links(body).await {
+                Ok(links) => links,
+                Err(error) => {
+                    warn!(member = %member.repository_name, %error, "Failed to parse Python virtual member index");
+                    upstream_failed = true;
+                    continue;
+                }
+            };
+            if let Some(upstream) = parts.extensions.remove::<UpstreamProjectIndex>() {
+                for link in &mut links {
+                    if let Some(href) =
+                        rewrite_virtual_index_href(&link.href, &artifact_base, &upstream.0)
+                    {
+                        link.href = href;
+                    }
+                }
             }
-            merged.push((member.priority, member.repository_name.clone(), links));
+            merged.push((member.priority, member.repository_name, links));
+        }
+
+        if merged.iter().all(|(_, _, links)| links.is_empty()) {
+            if let Some(failure) = auth_failure {
+                return Ok(if method == Method::HEAD {
+                    failure.map(|_| Body::empty())
+                } else {
+                    failure
+                });
+            }
+            if let Some(error) = member_error {
+                return Err(error);
+            }
+            if upstream_failed {
+                return Ok(response_html(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    b"Python project index unavailable".to_vec(),
+                ));
+            }
         }
 
         if merged.is_empty() {
-            if let Some(failure) = auth_failure {
-                return Ok(failure);
-            }
             let message = format!(
                 "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <title>Package not found</title>\n  </head>\n  <body>\n    <p>Package {} not found.</p>\n  </body>\n</html>\n",
                 html_escape(package_component)
             );
             let body = message.into_bytes();
-            return Ok(response_html(method, body));
+            return Ok(response_html(method, StatusCode::NOT_FOUND, body));
         }
 
         let body =
-            build_simple_index_html(package_component, &self.canonical_repository_base(), merged)
-                .into_bytes();
-        self.0.simple_cache.write().put(cache_key, body.clone());
-        Ok(response_html(method, body))
+            build_simple_index_html(package_component, &repository_base, merged).into_bytes();
+        if !upstream_failed && member_error.is_none() && auth_failure.is_none() {
+            self.0.simple_cache.write().put(cache_key, body.clone());
+        }
+        Ok(response_html(method, StatusCode::OK, body))
     }
 
     async fn forward_publish(
@@ -767,16 +802,15 @@ fn clone_parts(parts: &Parts) -> Parts {
         .0
 }
 
-fn response_html(method: Method, body: Vec<u8>) -> axum::response::Response {
-    if method == Method::HEAD {
-        return ResponseBuilder::ok()
-            .header(http::header::CONTENT_TYPE, mime::TEXT_HTML.to_string())
-            .header(CONTENT_LENGTH, body.len().to_string())
-            .empty();
-    }
-    ResponseBuilder::ok()
+fn response_html(method: Method, status: StatusCode, body: Vec<u8>) -> axum::response::Response {
+    let builder = ResponseBuilder::default()
+        .status(status)
         .header(http::header::CONTENT_TYPE, mime::TEXT_HTML.to_string())
-        .body(body)
+        .header(CONTENT_LENGTH, body.len().to_string());
+    if method == Method::HEAD {
+        return builder.empty();
+    }
+    builder.body(body)
 }
 
 fn build_simple_root_html(packages: &BTreeSet<String>) -> String {
