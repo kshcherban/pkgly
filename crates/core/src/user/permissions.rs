@@ -206,6 +206,20 @@ impl UpdatePermissions {
             separated.push("default_repository_actions = ");
             separated.push_bind_unseparated(default_repository_actions);
         }
+        // An explicit local update takes ownership of the flags it sets.
+        let local_roles: Vec<_> = [
+            self.admin.map(|_| "admin"),
+            self.user_manager.map(|_| "user_manager"),
+            self.system_manager.map(|_| "system_manager"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !local_roles.is_empty() {
+            separated.push("oauth2_granted_roles = ARRAY(SELECT unnest(oauth2_granted_roles) EXCEPT SELECT unnest(");
+            separated.push_bind_unseparated(local_roles);
+            separated.push_unseparated("::text[]))");
+        }
         query.push(" WHERE id = ");
         query.push_bind(user_id);
         let query = query.build();

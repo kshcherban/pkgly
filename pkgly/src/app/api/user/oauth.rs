@@ -1,9 +1,8 @@
-// ABOUTME: Implements OAuth2 provider discovery, login, callback, and RBAC sync.
+// ABOUTME: Implements OAuth2 provider listing, login, callback, and RBAC sync.
 // ABOUTME: Exchanges provider identities for local sessions and redirect responses.
 use std::{io, net::SocketAddr, str::FromStr};
 
 use crate::app::authentication::jwks::{JwksManager, ReqwestJwksFetcher};
-use crate::app::config::{OidcProviderConfig, TokenSource};
 use axum::{
     extract::{ConnectInfo, Extension, Path, Query, State},
     http::{
@@ -15,11 +14,9 @@ use axum::{
 use axum_extra::{TypedHeader, headers::UserAgent};
 use chrono::{DateTime, Duration, Utc};
 use nr_core::database::entities::user::{UserSafeData, UserType};
-use nr_core::user::permissions::UpdatePermissions;
 use oauth2::AuthorizationCode;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use tokio::sync::OnceCell;
 use tracing::{error, info, instrument, warn};
 use utoipa::{IntoParams, ToSchema};
 
@@ -61,6 +58,7 @@ pub struct OAuthCallbackQuery {
 pub struct OAuthProviderDescriptor {
     pub provider: String,
     pub login_path: String,
+    pub display_name: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -88,13 +86,15 @@ struct IdTokenClaims {
 }
 
 const OAUTH_STATE_TTL_SECONDS: i64 = 300;
-static OAUTH_STATE_TABLE_INIT: OnceCell<()> = OnceCell::const_new();
 
 struct PersistedOAuthState {
     provider: String,
     pkce_verifier: String,
     redirect: Option<String>,
     created_at: DateTime<Utc>,
+    nonce: Option<String>,
+    callback_uri: Option<String>,
+    config_fingerprint: Option<String>,
 }
 
 impl PersistedOAuthState {
@@ -110,41 +110,13 @@ impl PersistedOAuthState {
             provider,
             pkce_verifier: self.pkce_verifier,
             redirect: self.redirect,
+            nonce: self.nonce,
+            callback_uri: self.callback_uri,
+            config_fingerprint: self.config_fingerprint,
         })
     }
 }
 
-async fn ensure_oauth_state_storage(site: &Pkgly) -> Result<(), InternalError> {
-    let pool = site.database.clone();
-    OAUTH_STATE_TABLE_INIT
-        .get_or_try_init(|| async move {
-            sqlx::query(
-                r#"
-                CREATE TABLE IF NOT EXISTS oauth2_states (
-                    state TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    pkce_verifier TEXT NOT NULL,
-                    redirect TEXT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                "#,
-            )
-            .execute(&pool)
-            .await?;
-
-            sqlx::query(
-                r#"
-                CREATE INDEX IF NOT EXISTS idx_oauth2_states_created_at
-                    ON oauth2_states (created_at)
-                "#,
-            )
-            .execute(&pool)
-            .await?;
-            Ok::<(), InternalError>(())
-        })
-        .await?;
-    Ok(())
-}
 #[utoipa::path(
     get,
     path = "/oauth2/providers",
@@ -154,27 +126,24 @@ async fn ensure_oauth_state_storage(site: &Pkgly) -> Result<(), InternalError> {
 )]
 #[instrument(skip(site), fields(project_module = "Authentication", auth.oauth2 = true))]
 pub async fn list_providers(State(site): State<Pkgly>) -> Result<Response, InternalError> {
-    let Some(settings) = site.oauth2_settings() else {
+    let Some(_settings) = site.oauth2_settings() else {
         return Ok(ResponseBuilder::not_found().body("OAuth2 login is not enabled"));
     };
 
-    let mut providers = Vec::new();
-    if settings.google.is_some() {
-        providers.push(OAuthProviderDescriptor {
-            provider: OAuth2ProviderKind::Google.to_string(),
-            login_path: format!("{}/{}", settings.login_path.trim_end_matches('/'), "google"),
-        });
-    }
-    if settings.microsoft.is_some() {
-        providers.push(OAuthProviderDescriptor {
-            provider: OAuth2ProviderKind::Microsoft.to_string(),
-            login_path: format!(
-                "{}/{}",
-                settings.login_path.trim_end_matches('/'),
-                "microsoft"
-            ),
-        });
-    }
+    let providers = site
+        .oauth2_service()
+        .map(|service| {
+            service
+                .provider_descriptors()
+                .into_iter()
+                .map(|item| OAuthProviderDescriptor {
+                    provider: item.provider,
+                    login_path: item.login_path,
+                    display_name: item.display_name,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(ResponseBuilder::ok().json(&OAuthProvidersResponse { providers }))
 }
@@ -188,7 +157,7 @@ pub async fn list_providers(State(site): State<Pkgly>) -> Result<Response, Inter
     ),
     responses(
         (status = 303, description = "Redirect to external provider"),
-        (status = 404, description = "OAuth2 provider not configured")
+        (status = 404, description = "OAuth2 provider not configured"),
     ),
     tag = "user",
     security(())
@@ -301,90 +270,37 @@ pub async fn callback(
         return Ok(ResponseBuilder::not_found().body("OAuth2 login is not enabled"));
     };
     let base_url = resolve_base_url(&site);
-    let code_value = code.clone();
-    let state_value = state.clone();
-
+    let Some(persisted) = load_persisted_oauth_state(&site, state).await? else {
+        return Ok(oauth_service_error_response(
+            OAuth2ServiceError::InvalidState,
+        ));
+    };
+    service.forget_state(state);
+    if persisted.is_expired() {
+        return Ok(oauth_service_error_response(
+            OAuth2ServiceError::InvalidState,
+        ));
+    }
+    let export = match persisted.into_export() {
+        Ok(export) => export,
+        Err(err) => return Ok(oauth_service_error_response(err)),
+    };
     let exchange = match service
-        .exchange_code(
+        .exchange_code_with_export(
             base_url.as_deref(),
-            AuthorizationCode::new(code_value.clone()),
-            state,
+            AuthorizationCode::new(code.clone()),
+            export,
         )
         .await
     {
-        Ok(exchange) => {
-            if let Err(err) = delete_persisted_oauth_state(&site, state).await {
-                warn!(%err, "Failed to delete persisted OAuth2 state after successful exchange");
-            }
-            exchange
-        }
-        Err(OAuth2ServiceError::InvalidState) => {
-            match load_persisted_oauth_state(&site, state).await? {
-                Some(persisted) => {
-                    if persisted.is_expired() {
-                        if let Err(err) = delete_persisted_oauth_state(&site, state).await {
-                            warn!(%err, "Failed to delete expired OAuth2 state");
-                        }
-                        return Ok(oauth_service_error_response(
-                            OAuth2ServiceError::InvalidState,
-                        ));
-                    }
-                    let export = match persisted.into_export() {
-                        Ok(export) => export,
-                        Err(err) => {
-                            if let Err(cleanup_err) =
-                                delete_persisted_oauth_state(&site, state).await
-                            {
-                                warn!(%cleanup_err, "Failed to delete invalid OAuth2 state");
-                            }
-                            return Ok(oauth_service_error_response(err));
-                        }
-                    };
-                    match service
-                        .exchange_code_with_export(
-                            base_url.as_deref(),
-                            AuthorizationCode::new(code_value.clone()),
-                            export,
-                        )
-                        .await
-                    {
-                        Ok(exchange) => {
-                            if let Err(err) = delete_persisted_oauth_state(&site, state).await {
-                                warn!(
-                                    %err,
-                                    "Failed to delete persisted OAuth2 state after fallback exchange"
-                                );
-                            }
-                            exchange
-                        }
-                        Err(err) => {
-                            if let Err(cleanup_err) =
-                                delete_persisted_oauth_state(&site, state).await
-                            {
-                                warn!(%cleanup_err, "Failed to delete persisted OAuth2 state after fallback failure");
-                            }
-                            warn!(%err, "OAuth2 code exchange failed using persisted state");
-                            return Ok(oauth_service_error_response(err));
-                        }
-                    }
-                }
-                None => {
-                    warn!(state = %state_value, "OAuth2 state not found in persistent store");
-                    return Ok(oauth_service_error_response(
-                        OAuth2ServiceError::InvalidState,
-                    ));
-                }
-            }
-        }
+        Ok(exchange) => exchange,
         Err(err) => {
             warn!(%err, "OAuth2 code exchange failed");
             return Ok(oauth_service_error_response(err));
         }
     };
 
-    let Some(oauth_settings) = site.oauth2_settings_raw() else {
-        return Ok(ResponseBuilder::not_found().body("OAuth2 configuration missing"));
-    };
+    let oauth_settings = service.settings().clone();
 
     let id_token = match exchange.token_response.extra_fields().id_token.as_ref() {
         Some(token) => token,
@@ -400,7 +316,11 @@ pub async fn callback(
     };
 
     // Create a JWKS manager for OIDC token verification
-    let fetcher = match ReqwestJwksFetcher::new() {
+    let fetcher = match if matches!(&exchange.provider, OAuth2ProviderKind::Custom(_)) {
+        ReqwestJwksFetcher::new_without_redirects()
+    } else {
+        ReqwestJwksFetcher::new()
+    } {
         Ok(fetcher) => fetcher,
         Err(err) => {
             error!(%err, "Failed to create JWKS fetcher");
@@ -415,60 +335,24 @@ pub async fn callback(
 
     let jwks_manager = JwksManager::new(fetcher, std::time::Duration::from_secs(3600));
 
-    // Create OIDC provider config based on the provider
-    let provider_config = match exchange.provider {
-        OAuth2ProviderKind::Google => OidcProviderConfig {
-            name: "google-oauth2".to_string(),
-            issuer: "https://accounts.google.com".to_string(),
-            audience: oauth_settings
-                .google
-                .as_ref()
-                .map(|g| g.client_id.clone())
-                .unwrap_or_default(),
-            jwks_url: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
-            token_source: TokenSource::Header {
-                name: "Authorization".to_string(),
-                prefix: Some("Bearer ".to_string()),
-            },
-            subject_claim: None,
-            email_claim: None,
-            display_name_claim: None,
-            role_claims: Vec::new(),
+    let verified = match &exchange.provider {
+        OAuth2ProviderKind::Custom(_) => match exchange.nonce.as_deref() {
+            Some(nonce) => {
+                service
+                    .verify_generic_token(&exchange, id_token, nonce, &jwks_manager)
+                    .await
+            }
+            None => Err("Missing saved OIDC nonce".into()),
         },
-        OAuth2ProviderKind::Microsoft => OidcProviderConfig {
-            name: "microsoft-oauth2".to_string(),
-            issuer: "https://login.microsoftonline.com/common/v2.0".to_string(),
-            audience: oauth_settings
-                .microsoft
-                .as_ref()
-                .map(|m| m.client_id.clone())
-                .unwrap_or_default(),
-            jwks_url: Some(
-                "https://login.microsoftonline.com/common/discovery/v2.0/keys".to_string(),
-            ),
-            token_source: TokenSource::Header {
-                name: "Authorization".to_string(),
-                prefix: Some("Bearer ".to_string()),
-            },
-            subject_claim: None,
-            email_claim: None,
-            display_name_claim: None,
-            role_claims: Vec::new(),
-        },
-    };
-
-    // Verify the ID token using JWKS
-    let claims_map = match jwks_manager.verify(id_token, &provider_config).await {
-        Ok(claims) => claims,
-        Err(err) => {
-            error!(%err, "Failed to verify id_token signature");
-            let api_error: APIErrorResponse<(), ()> = APIErrorResponse {
-                message: "Invalid identity token signature".into(),
-                details: None,
-                error: None,
-            };
-            return Ok(ResponseBuilder::unauthorized().json(&api_error));
+        _ => {
+            service
+                .verify_builtin_token(&exchange.provider, id_token, &jwks_manager)
+                .await
         }
+    };
+    let claims_map = match verified {
+        Ok(claims) => claims,
+        Err(_) => return Ok(ResponseBuilder::unauthorized().body("Invalid identity token")),
     };
 
     // Extract the claims we need from the verified token
@@ -486,116 +370,49 @@ pub async fn callback(
             }
         };
 
-    let claim_groups = extract_roles(exchange.provider, &claims);
+    let claim_groups = extract_roles(exchange.provider.clone(), &claims);
     let mapped_roles = map_roles_from_claims(
-        exchange.provider,
+        exchange.provider.clone(),
         &claim_groups,
         &oauth_settings.group_role_mappings,
     );
-    let has_mapped_roles = !mapped_roles.is_empty();
     let principal = build_principal(&claims);
     let subject_identifier = principal.email.as_deref().unwrap_or(&principal.username);
-
     let rbac = site.oauth2_rbac();
-    let mut existing_roles: Vec<String> = Vec::new();
-    if let Some(ref rbac_engine) = rbac {
-        match rbac_engine.roles_for_user(subject_identifier).await {
-            Ok(roles) => existing_roles = roles,
-            Err(err) => {
-                warn!(
-                    %err,
-                    provider = %exchange.provider,
-                    subject = subject_identifier,
-                    "Failed to load existing OAuth2 RBAC roles"
-                );
-            }
-        }
-    }
-    let has_existing_roles = !existing_roles.is_empty();
+    let configured_roles = rbac.as_ref().map_or(&[][..], |rbac| {
+        rbac.configured_roles_for_user(subject_identifier)
+    });
 
-    if rbac.is_some() && !has_mapped_roles && !has_existing_roles {
-        warn!(
-            provider = %exchange.provider,
-            subject = subject_identifier,
-            "OAuth2 login denied: no roles mapped for subject"
-        );
+    if rbac.is_some() && mapped_roles.is_empty() && configured_roles.is_empty() {
+        match find_oauth_user(&site, &principal).await {
+            Ok(Some(user)) => {
+                if let Err(response) = sync_oauth_role_flags(&site, user.id, &[]).await {
+                    return Ok(response);
+                }
+            }
+            Ok(None) => {}
+            Err(response) => return Ok(response),
+        }
         return Ok(oauth_denied_redirect("no_roles"));
     }
 
-    let rbac_enabled = rbac.is_some();
-
-    let mut user = match resolve_oauth_user(&site, &oauth_settings, &principal).await {
+    let user = match resolve_oauth_user(&site, &oauth_settings, &principal).await {
         Ok(user) => user,
         Err(response) => return Ok(response),
     };
-
     if !user.active {
         warn!(user_id = user.id, "Inactive user attempted OAuth2 login");
         return Ok(oauth_denied_redirect("inactive"));
     }
 
-    let email = user
-        .email
-        .as_ref()
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| user.username.to_string());
-    if existing_roles.is_empty() && subject_identifier != email {
-        if let Some(ref rbac_engine) = rbac {
-            match rbac_engine.roles_for_user(&email).await {
-                Ok(roles) => existing_roles = roles,
-                Err(err) => {
-                    warn!(
-                        %err,
-                        provider = %exchange.provider,
-                        subject = %email,
-                        "Failed to load existing OAuth2 RBAC roles for resolved email"
-                    );
-                }
-            }
-        }
-    }
-
-    if has_mapped_roles {
-        if let Err(err) = site.apply_oauth_roles(&email, &mapped_roles).await {
-            warn!(%err, user_id = user.id, "Failed to apply OAuth2 RBAC roles");
-        }
-    }
-
-    let effective_roles = if has_mapped_roles {
-        mapped_roles.clone()
-    } else {
-        existing_roles.clone()
-    };
-
-    let admin_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("admin"));
-    let user_manager_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("user_manager"));
-    let system_manager_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("system_manager"));
-
-    if rbac_enabled
-        && (!effective_roles.is_empty())
-        && (admin_role != user.admin
-            || user_manager_role != user.user_manager
-            || system_manager_role != user.system_manager)
-    {
-        let update = UpdatePermissions {
-            admin: Some(admin_role),
-            user_manager: Some(user_manager_role),
-            system_manager: Some(system_manager_role),
-            default_repository_actions: None,
-            repository_permissions: Default::default(),
-        };
-        if let Err(err) = update.update_permissions(user.id, &site.database).await {
-            warn!(%err, user_id = user.id, "Failed to synchronize OAuth2 user flags");
+    if rbac.is_some() {
+        let roles = if mapped_roles.is_empty() {
+            configured_roles
         } else {
-            user.admin = admin_role;
-            user.user_manager = user_manager_role;
-            user.system_manager = system_manager_role;
+            &mapped_roles
+        };
+        if let Err(response) = sync_oauth_role_flags(&site, user.id, roles).await {
+            return Ok(response);
         }
     }
 
@@ -658,11 +475,47 @@ fn resolve_base_url(site: &Pkgly) -> Option<String> {
     None
 }
 
-async fn resolve_oauth_user(
+async fn sync_oauth_role_flags(
     site: &Pkgly,
-    settings: &OAuth2Settings,
+    user_id: i32,
+    roles: &[String],
+) -> Result<(), Response> {
+    let has_role = |name: &str| roles.iter().any(|role| role.eq_ignore_ascii_case(name));
+    // Mark only elevations applied by OAuth so revocation preserves local grants.
+    sqlx::query_scalar::<_, i32>(
+        r#"
+        UPDATE users SET
+            admin = $2 OR (admin AND NOT ('admin' = ANY(oauth2_granted_roles))),
+            user_manager = $3 OR (user_manager AND NOT ('user_manager' = ANY(oauth2_granted_roles))),
+            system_manager = $4 OR (system_manager AND NOT ('system_manager' = ANY(oauth2_granted_roles))),
+            oauth2_granted_roles = array_remove(ARRAY[
+                CASE WHEN $2 AND (NOT admin OR 'admin' = ANY(oauth2_granted_roles)) THEN 'admin' END,
+                CASE WHEN $3 AND (NOT user_manager OR 'user_manager' = ANY(oauth2_granted_roles))
+                    THEN 'user_manager' END,
+                CASE WHEN $4 AND (NOT system_manager OR 'system_manager' = ANY(oauth2_granted_roles))
+                    THEN 'system_manager' END
+            ], NULL::text)
+        WHERE id = $1
+        RETURNING id
+        "#,
+    )
+    .bind(user_id)
+    .bind(has_role("admin"))
+    .bind(has_role("user_manager"))
+    .bind(has_role("system_manager"))
+    .fetch_one(&site.database)
+    .await
+    .map_err(|err| {
+        warn!(%err, user_id, "Failed to synchronize OAuth2 user flags");
+        internal_login_error()
+    })?;
+    Ok(())
+}
+
+async fn find_oauth_user(
+    site: &Pkgly,
     principal: &SsoPrincipal,
-) -> Result<UserSafeData, Response> {
+) -> Result<Option<UserSafeData>, Response> {
     if let Some(email) = principal.email.as_ref() {
         if !principal.email_verified {
             warn!(
@@ -672,7 +525,7 @@ async fn resolve_oauth_user(
             );
         } else {
             match UserSafeData::get_by_email(email, &site.database).await {
-                Ok(Some(user)) => return Ok(user),
+                Ok(Some(user)) => return Ok(Some(user)),
                 Ok(None) => {}
                 Err(err) => {
                     error!(%err, "Failed to lookup user by email during OAuth2 login");
@@ -683,12 +536,21 @@ async fn resolve_oauth_user(
     }
 
     match UserSafeData::get_by_username_or_email(&principal.username, &site.database).await {
-        Ok(Some(user)) => return Ok(user),
-        Ok(None) => {}
+        Ok(user) => Ok(user),
         Err(err) => {
             error!(%err, "Failed to lookup user by username during OAuth2 login");
-            return Err(internal_login_error());
+            Err(internal_login_error())
         }
+    }
+}
+
+async fn resolve_oauth_user(
+    site: &Pkgly,
+    settings: &OAuth2Settings,
+    principal: &SsoPrincipal,
+) -> Result<UserSafeData, Response> {
+    if let Some(user) = find_oauth_user(site, principal).await? {
+        return Ok(user);
     }
 
     if !settings.auto_create_users {
@@ -712,16 +574,18 @@ async fn persist_oauth_state(
     state: &str,
     snapshot: &OAuthStateExport,
 ) -> Result<(), InternalError> {
-    ensure_oauth_state_storage(site).await?;
     prune_persisted_oauth_states(site).await?;
     sqlx::query(
         r#"
-        INSERT INTO oauth2_states (state, provider, pkce_verifier, redirect)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO oauth2_states (state, provider, pkce_verifier, redirect, nonce, callback_uri,
+                                   config_fingerprint)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (state) DO UPDATE
         SET provider = EXCLUDED.provider,
             pkce_verifier = EXCLUDED.pkce_verifier,
             redirect = EXCLUDED.redirect,
+            nonce = EXCLUDED.nonce, callback_uri = EXCLUDED.callback_uri,
+            config_fingerprint = EXCLUDED.config_fingerprint,
             created_at = NOW()
         "#,
     )
@@ -729,6 +593,9 @@ async fn persist_oauth_state(
     .bind(snapshot.provider.to_string())
     .bind(snapshot.pkce_verifier.as_str())
     .bind(snapshot.redirect.as_deref())
+    .bind(snapshot.nonce.as_deref())
+    .bind(snapshot.callback_uri.as_deref())
+    .bind(snapshot.config_fingerprint.as_deref())
     .execute(&site.database)
     .await?;
     Ok(())
@@ -738,42 +605,33 @@ async fn load_persisted_oauth_state(
     site: &Pkgly,
     state: &str,
 ) -> Result<Option<PersistedOAuthState>, InternalError> {
-    ensure_oauth_state_storage(site).await?;
     let row = sqlx::query(
         r#"
-        SELECT provider, pkce_verifier, redirect, created_at
-        FROM oauth2_states
+        DELETE FROM oauth2_states
         WHERE state = $1
+        RETURNING provider, pkce_verifier, redirect, created_at, nonce, callback_uri,
+                  config_fingerprint
         "#,
     )
     .bind(state)
     .fetch_optional(&site.database)
     .await?;
 
-    Ok(row.map(|record| PersistedOAuthState {
+    let Some(record) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PersistedOAuthState {
         provider: record.get::<String, _>("provider"),
         pkce_verifier: record.get::<String, _>("pkce_verifier"),
         redirect: record.get::<Option<String>, _>("redirect"),
         created_at: record.get::<DateTime<Utc>, _>("created_at"),
+        nonce: record.get("nonce"),
+        callback_uri: record.get("callback_uri"),
+        config_fingerprint: record.get("config_fingerprint"),
     }))
 }
 
-async fn delete_persisted_oauth_state(site: &Pkgly, state: &str) -> Result<(), InternalError> {
-    ensure_oauth_state_storage(site).await?;
-    sqlx::query(
-        r#"
-        DELETE FROM oauth2_states
-        WHERE state = $1
-        "#,
-    )
-    .bind(state)
-    .execute(&site.database)
-    .await?;
-    Ok(())
-}
-
 async fn prune_persisted_oauth_states(site: &Pkgly) -> Result<(), InternalError> {
-    ensure_oauth_state_storage(site).await?;
     sqlx::query(
         r#"
         DELETE FROM oauth2_states
