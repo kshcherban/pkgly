@@ -52,9 +52,6 @@ const routes = [
     path: "/oauth/denied",
     name: "oauth-denied",
     component: OAuthDeniedView,
-    meta: {
-      skipRoutesJson: true,
-    },
   },
   ...repositoryPages,
   ...adminRoutes,

@@ -3,6 +3,7 @@
 use std::{io, net::SocketAddr, str::FromStr};
 
 use crate::app::authentication::jwks::{JwksManager, ReqwestJwksFetcher};
+use crate::app::authentication::oauth::OAuth2Rbac;
 use crate::app::config::{OidcProviderConfig, TokenSource};
 use axum::{
     extract::{ConnectInfo, Extension, Path, Query, State},
@@ -14,7 +15,6 @@ use axum::{
 };
 use axum_extra::{TypedHeader, headers::UserAgent};
 use chrono::{DateTime, Duration, Utc};
-use nr_core::database::entities::user::{UserSafeData, UserType};
 use nr_core::user::permissions::UpdatePermissions;
 use oauth2::AuthorizationCode;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use crate::{
     app::{
         Pkgly,
         authentication::oauth::{OAuth2ServiceError, OAuthStateExport},
-        config::{OAuth2GroupRoleMapping, OAuth2ProviderKind, OAuth2Settings},
+        config::{OAuth2GroupRoleMapping, OAuth2ProviderKind},
     },
     error::{InternalError, OtherInternalError},
     utils::{
@@ -38,8 +38,10 @@ use crate::{
 
 use super::{
     session_cookie,
-    sso::{SsoPrincipal, create_user, normalize_username, sanitize_redirect},
+    sso::{SsoPrincipal, normalize_username, sanitize_redirect},
 };
+
+mod accounts;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -70,6 +72,7 @@ pub struct OAuthProvidersResponse {
 
 #[derive(Clone, Debug, Deserialize)]
 struct IdTokenClaims {
+    iss: String,
     sub: String,
     #[serde(default)]
     email: Option<String>,
@@ -492,80 +495,29 @@ pub async fn callback(
         &claim_groups,
         &oauth_settings.group_role_mappings,
     );
-    let has_mapped_roles = !mapped_roles.is_empty();
-    let principal = build_principal(&claims);
-    let subject_identifier = principal.email.as_deref().unwrap_or(&principal.username);
-
     let rbac = site.oauth2_rbac();
-    let mut existing_roles: Vec<String> = Vec::new();
-    if let Some(ref rbac_engine) = rbac {
-        match rbac_engine.roles_for_user(subject_identifier).await {
-            Ok(roles) => existing_roles = roles,
-            Err(err) => {
-                warn!(
-                    %err,
-                    provider = %exchange.provider,
-                    subject = subject_identifier,
-                    "Failed to load existing OAuth2 RBAC roles"
-                );
-            }
-        }
-    }
-    let has_existing_roles = !existing_roles.is_empty();
-
-    if rbac.is_some() && !has_mapped_roles && !has_existing_roles {
-        warn!(
-            provider = %exchange.provider,
-            subject = subject_identifier,
-            "OAuth2 login denied: no roles mapped for subject"
-        );
-        return Ok(oauth_denied_redirect("no_roles"));
-    }
-
-    let rbac_enabled = rbac.is_some();
-
-    let mut user = match resolve_oauth_user(&site, &oauth_settings, &principal).await {
-        Ok(user) => user,
+    let (mut user, effective_roles) = match accounts::authorize(
+        &site.database,
+        &claims,
+        oauth_settings.auto_create_users,
+        rbac.as_deref(),
+        &mapped_roles,
+    )
+    .await
+    {
+        Ok(account) => account,
         Err(response) => return Ok(response),
     };
 
-    if !user.active {
-        warn!(user_id = user.id, "Inactive user attempted OAuth2 login");
-        return Ok(oauth_denied_redirect("inactive"));
-    }
-
-    let email = user
-        .email
-        .as_ref()
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| user.username.to_string());
-    if existing_roles.is_empty() && subject_identifier != email {
-        if let Some(ref rbac_engine) = rbac {
-            match rbac_engine.roles_for_user(&email).await {
-                Ok(roles) => existing_roles = roles,
-                Err(err) => {
-                    warn!(
-                        %err,
-                        provider = %exchange.provider,
-                        subject = %email,
-                        "Failed to load existing OAuth2 RBAC roles for resolved email"
-                    );
-                }
-            }
+    if let Some(engine) = rbac.as_ref().filter(|_| !mapped_roles.is_empty()) {
+        if let Err(err) = engine
+            .set_roles_for_user(accounts::role_subject(&user), &mapped_roles)
+            .await
+        {
+            error!(%err, user_id = user.id, "Failed to apply OAuth2 RBAC roles");
+            return Ok(internal_login_error());
         }
     }
-
-    if has_mapped_roles {
-        if let Err(err) = site.apply_oauth_roles(&email, &mapped_roles).await {
-            warn!(%err, user_id = user.id, "Failed to apply OAuth2 RBAC roles");
-        }
-    }
-
-    let effective_roles = if has_mapped_roles {
-        mapped_roles.clone()
-    } else {
-        existing_roles.clone()
-    };
 
     let admin_role = effective_roles
         .iter()
@@ -577,7 +529,7 @@ pub async fn callback(
         .iter()
         .any(|role| role.eq_ignore_ascii_case("system_manager"));
 
-    if rbac_enabled
+    if rbac.is_some()
         && (!effective_roles.is_empty())
         && (admin_role != user.admin
             || user_manager_role != user.user_manager
@@ -591,7 +543,8 @@ pub async fn callback(
             repository_permissions: Default::default(),
         };
         if let Err(err) = update.update_permissions(user.id, &site.database).await {
-            warn!(%err, user_id = user.id, "Failed to synchronize OAuth2 user flags");
+            error!(%err, user_id = user.id, "Failed to synchronize OAuth2 user flags");
+            return Ok(internal_login_error());
         } else {
             user.admin = admin_role;
             user.user_manager = user_manager_role;
@@ -656,55 +609,6 @@ fn resolve_base_url(site: &Pkgly) -> Option<String> {
         return Some(instance.app_url.clone());
     }
     None
-}
-
-async fn resolve_oauth_user(
-    site: &Pkgly,
-    settings: &OAuth2Settings,
-    principal: &SsoPrincipal,
-) -> Result<UserSafeData, Response> {
-    if let Some(email) = principal.email.as_ref() {
-        if !principal.email_verified {
-            warn!(
-                email = %email,
-                username = %principal.username,
-                "OAuth2 email lookup skipped: email not verified by identity provider"
-            );
-        } else {
-            match UserSafeData::get_by_email(email, &site.database).await {
-                Ok(Some(user)) => return Ok(user),
-                Ok(None) => {}
-                Err(err) => {
-                    error!(%err, "Failed to lookup user by email during OAuth2 login");
-                    return Err(internal_login_error());
-                }
-            }
-        }
-    }
-
-    match UserSafeData::get_by_username_or_email(&principal.username, &site.database).await {
-        Ok(Some(user)) => return Ok(user),
-        Ok(None) => {}
-        Err(err) => {
-            error!(%err, "Failed to lookup user by username during OAuth2 login");
-            return Err(internal_login_error());
-        }
-    }
-
-    if !settings.auto_create_users {
-        return Err(oauth_denied_redirect("no_account"));
-    }
-
-    if principal.email.is_some() && !principal.email_verified {
-        warn!(
-            email = %principal.email.as_deref().unwrap_or("?"),
-            username = %principal.username,
-            "OAuth2 auto-create rejected: email not verified"
-        );
-        return Err(oauth_denied_redirect("unverified_email"));
-    }
-
-    create_user(site, principal).await
 }
 
 async fn persist_oauth_state(

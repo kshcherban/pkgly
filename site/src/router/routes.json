@@ -8,6 +8,10 @@
         "name": "login"
     },
     {
+        "path": "/oauth/denied",
+        "name": "oauth-denied"
+    },
+    {
         "path": "/logout",
         "name": "logout"
     },

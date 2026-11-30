@@ -112,11 +112,23 @@ In addition to trusting upstream SSO headers, Pkgly can act as an OAuth2 client 
 5. Grant the `openid`, `profile`, and `email` API permissions for the Microsoft Graph. Add the `GroupMember.Read.All` permission if you want group claims in the ID token.
 6. Paste the client information into the Pkgly OAuth2 configuration and, if desired, provide the tenant ID and additional scopes.
 
+### Linking OAuth identities to local accounts
+
+On the first sign-in, Pkgly matches the provider's verified email to the local account and records the exact issuer (`iss`) and subject (`sub`). If automatic provisioning is enabled, an unmatched verified email can create a new account. Pkgly uses the preferred username as a suggested name for that account and assigns a suffix if the name is taken. Subsequent sign-ins use the stored identity link, including after the provider changes or omits the email.
+
+**Upgrade:** Accounts previously matched by username need a verified email match on their next OAuth sign-in or an explicit link. For a provider that omits `email_verified: true`, an administrator can pre-link the account in PostgreSQL. Verify the local user ID and the provider-issued subject for this client through your identity administration process, then insert the link using bound parameters:
+
+```sql
+INSERT INTO oauth_identities (issuer, subject, user_id) VALUES ($1, $2, $3);
+```
+
+Each issuer can link one subject to a given local user. Inactive users and users without the required RBAC grants remain ineligible to sign in.
+
 ### Mapping Provider Roles to Casbin Policies
 
 - The OAuth2 callback inspects the `roles` and `groups` claims in the ID token.
 - Microsoft Entra can emit security groups or application roles. Google typically requires an external process to supply group membership; Pkgly falls back to `group:<email>` when none are present.
-- Any roles discovered are synchronized with the configured Casbin model/policy. Pkgly assigns the authenticated email address as the Casbin subject and rewrites its group membership before each session.
+- Any roles discovered are synchronized with the configured Casbin model/policy. Pkgly uses the local account’s stored email (or its username when it has no email) as the Casbin subject and rewrites its group membership before each session.
 - In the UI you can add *Group to role mappings* that translate provider group IDs into Pkgly roles (for example mapping `Employee.ReadWrite.All` to the `read/write` Casbin role). Mappings are applied in addition to the raw roles in the token, so you can keep both coarse and fine-grained assignments.
 - Pkgly exposes every role it finds in the current Casbin policy as auto-complete suggestions when you edit the mapping list. That list is generated directly from the policy stored in the database.
 

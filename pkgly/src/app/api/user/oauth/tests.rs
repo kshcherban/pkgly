@@ -1,9 +1,12 @@
+// ABOUTME: Exercises OAuth claim handling and local account resolution.
+// ABOUTME: Checks role mapping and verified identity requirements.
 #![allow(clippy::expect_used, clippy::panic, clippy::todo, clippy::unwrap_used)]
 use super::*;
 
 #[test]
 fn extract_roles_combines_roles_and_groups() {
     let claims = IdTokenClaims {
+        iss: "https://accounts.google.com".into(),
         sub: "user-1".to_string(),
         email: Some("user@example.com".to_string()),
         email_verified: None,
@@ -21,6 +24,7 @@ fn extract_roles_combines_roles_and_groups() {
 #[test]
 fn extract_roles_adds_google_fallback_when_missing() {
     let claims = IdTokenClaims {
+        iss: "https://accounts.google.com".into(),
         sub: "user-2".to_string(),
         email: Some("user@example.com".to_string()),
         email_verified: Some(true),
@@ -38,6 +42,7 @@ fn extract_roles_adds_google_fallback_when_missing() {
 #[test]
 fn extract_roles_skips_google_email_fallback_when_unverified() {
     let claims = IdTokenClaims {
+        iss: "https://accounts.google.com".into(),
         sub: "user-3".to_string(),
         email: Some("user@example.com".to_string()),
         email_verified: Some(false),
@@ -81,4 +86,99 @@ fn oauth_denied_redirect_sets_location_header() {
         .get(LOCATION)
         .and_then(|value| value.to_str().ok());
     assert_eq!(location, Some("/oauth/denied?reason=invalid_state"));
+}
+
+#[tokio::test]
+async fn oauth_identity_requires_verified_link_to_existing_account() {
+    use crate::app::api::user::tests::{fresh_db, insert_user};
+    let _guard = crate::test_support::DB_TEST_LOCK.lock().await;
+    let db = fresh_db().await;
+    let pool = db.pool();
+    insert_user(
+        pool,
+        "Previously registered",
+        "member",
+        "member@example.org",
+    )
+    .await;
+    let mut claims: IdTokenClaims = serde_json::from_value(serde_json::json!({
+        "iss":"https://accounts.google.com", "sub":"stable-member-id", "preferred_username":"member", "email":"member@example.org"
+    }))
+    .unwrap();
+    let rbac = OAuth2Rbac::from_config(&crate::app::config::OAuth2CasbinConfig {
+        policy: "g, member@example.org, readonly\ng, other@example.org, admin".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let resolve = |claims: IdTokenClaims| {
+        let rbac = &rbac;
+        async move { accounts::authorize(pool, &claims, false, Some(rbac), &[]).await }
+    };
+    let denied = resolve(claims.clone()).await.unwrap_err();
+    assert_eq!(
+        denied.headers()[LOCATION],
+        "/oauth/denied?reason=unverified_email"
+    );
+
+    claims.email_verified = Some(true);
+    let (member, roles) = resolve(claims.clone()).await.unwrap();
+    assert_eq!(roles, ["readonly"]);
+    claims.email_verified = Some(false);
+    claims.email = Some("other@example.org".into());
+    claims.preferred_username = None;
+    let (returning, roles) = resolve(claims.clone()).await.unwrap();
+    assert_eq!(member.id, returning.id);
+    assert_eq!(roles, ["readonly"]);
+
+    let mut other_claims = claims.clone();
+    other_claims.iss = "https://another-issuer.example".into();
+    let separate_issuer = accounts::authorize(pool, &other_claims, true, Some(&rbac), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        separate_issuer.headers()[LOCATION],
+        "/oauth/denied?reason=unverified_email"
+    );
+
+    claims.sub = "different-subject".into();
+    claims.email_verified = Some(true);
+    claims.email = Some("member@example.org".into());
+    let denied = resolve(claims).await.unwrap_err();
+    assert_eq!(
+        denied.headers()[LOCATION],
+        "/oauth/denied?reason=identity_conflict"
+    );
+}
+
+#[tokio::test]
+async fn oauth_provisioning_commits_only_an_authorized_identity() {
+    use crate::app::api::user::tests::{fresh_db, insert_user};
+    let _guard = crate::test_support::DB_TEST_LOCK.lock().await;
+    let db = fresh_db().await;
+    let pool = db.pool();
+    let existing = insert_user(pool, "Member", "member", "old@example.org").await;
+    let claims = serde_json::from_value(serde_json::json!({
+        "iss":"https://accounts.google.com", "sub":"new-member-id", "preferred_username":"member", "email":"new@example.org",
+        "email_verified":true
+    }))
+    .unwrap();
+    let rbac = OAuth2Rbac::from_config(&Default::default()).await.unwrap();
+    let denied = accounts::authorize(pool, &claims, true, Some(&rbac), &[])
+        .await
+        .unwrap_err();
+    assert_eq!(denied.headers()[LOCATION], "/oauth/denied?reason=no_roles");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    let mapped = vec!["readonly".to_string()];
+    let attempt = || accounts::authorize(pool, &claims, true, Some(&rbac), &mapped);
+    let (first, second) = tokio::join!(attempt(), attempt());
+    let (created, _) = first.unwrap();
+    assert_ne!(created.id, existing.id);
+    assert_eq!(created.id, second.unwrap().0.id);
+    assert_eq!(created.email.unwrap().to_string(), "new@example.org");
 }
