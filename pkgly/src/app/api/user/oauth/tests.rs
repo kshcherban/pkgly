@@ -132,14 +132,26 @@ async fn oauth_identity_requires_verified_link_to_existing_account() {
     );
 
     claims.email_verified = Some(true);
-    let (member, roles) = resolve(claims.clone()).await.unwrap();
-    assert_eq!(roles, ["readonly"]);
+    let member = resolve(claims.clone()).await.unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT admin FROM users WHERE id = $1")
+            .bind(member.id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
     claims.email_verified = Some(false);
     claims.email = Some("other@example.org".into());
     claims.preferred_username = None;
-    let (returning, roles) = resolve(claims.clone()).await.unwrap();
+    let returning = resolve(claims.clone()).await.unwrap();
     assert_eq!(member.id, returning.id);
-    assert_eq!(roles, ["readonly"]);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT admin FROM users WHERE id = $1")
+            .bind(member.id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    );
 
     let mut other_claims = claims.clone();
     other_claims.iss = "https://another-issuer.example".into();
@@ -208,8 +220,55 @@ async fn oauth_provisioning_commits_only_an_authorized_identity() {
     let mapped = vec!["readonly".to_string()];
     let attempt = || accounts::authorize(pool, &claims, true, Some(&rbac), &mapped);
     let (first, second) = tokio::join!(attempt(), attempt());
-    let (created, _) = first.unwrap();
+    let created = first.unwrap();
     assert_ne!(created.id, existing.id);
-    assert_eq!(created.id, second.unwrap().0.id);
+    assert_eq!(created.id, second.unwrap().id);
     assert_eq!(created.email.unwrap().to_string(), "new@example.org");
+}
+
+#[test]
+fn generic_oidc_principal_uses_standard_claims_and_never_assumes_verified_email() {
+    for verified in [None, Some(false), Some(true)] {
+        let claims: IdTokenClaims = serde_json::from_value(serde_json::json!({
+            "iss":"https://issuer.example","sub":"opaque-id", "preferred_username":"User.Name", "email":"user@example.com",
+            "email_verified":verified, "name":"Display Name"
+        }))
+        .unwrap();
+        let principal = build_principal(&claims);
+        assert_eq!(principal.username, "user_name");
+        assert_eq!(principal.email_verified, verified == Some(true));
+        assert_eq!(principal.display_name, "Display Name");
+        assert_eq!(principal.email.as_deref(), Some("user@example.com"));
+        assert!(extract_roles("company-sso".parse().unwrap(), &claims).is_empty());
+    }
+}
+
+mod database;
+
+#[test]
+fn generic_oidc_persisted_state_expiry_and_legacy_rows() {
+    let legacy = PersistedOAuthState {
+        provider: "google".into(),
+        pkce_verifier: "saved".into(),
+        redirect: None,
+        created_at: Utc::now(),
+        nonce: None,
+        callback_uri: None,
+        config_fingerprint: None,
+    };
+    assert!(!legacy.is_expired());
+    assert_eq!(
+        legacy.into_export().unwrap().provider,
+        OAuth2ProviderKind::Google
+    );
+    let expired = PersistedOAuthState {
+        provider: "company".into(),
+        pkce_verifier: "saved".into(),
+        redirect: None,
+        created_at: Utc::now() - Duration::seconds(301),
+        nonce: Some("nonce".into()),
+        callback_uri: None,
+        config_fingerprint: None,
+    };
+    assert!(expired.is_expired());
 }

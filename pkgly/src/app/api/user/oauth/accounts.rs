@@ -1,11 +1,11 @@
 // ABOUTME: Resolves verified OAuth identities to local accounts in PostgreSQL.
-// ABOUTME: Commits eligible account links before the callback synchronizes roles and issues a session.
+// ABOUTME: Reconciles OAuth-owned permission flags before admitting or denying a login.
 use axum::response::Response;
 use nr_core::{
     database::entities::user::UserSafeData,
     user::{Email, Username},
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 use tracing::{error, warn};
 
 use super::super::sso::generate_username_candidate;
@@ -26,7 +26,7 @@ pub(super) async fn authorize(
     auto_create: bool,
     rbac: Option<&OAuth2Rbac>,
     mapped_roles: &[String],
-) -> Result<(UserSafeData, Vec<String>), Response> {
+) -> Result<UserSafeData, Response> {
     if claims.sub.is_empty() {
         return Err(deny(claims, None, "identity_conflict"));
     }
@@ -40,32 +40,72 @@ pub(super) async fn authorize(
     .fetch_optional(&mut *tx)
     .await
     .map_err(database_error)?;
+    let mut pending = tx.begin().await.map_err(database_error)?;
     let user = match linked {
         Some(user) => user,
         None => {
-            let user = first_login(&mut tx, claims, auto_create).await?;
-            bind_identity(&mut tx, claims, user.id).await?;
+            let user = first_login(&mut pending, claims, auto_create).await?;
+            bind_identity(&mut pending, claims, user.id).await?;
             user
         }
     };
     if !user.active {
         return Err(deny(claims, Some(user.id), "inactive"));
     }
-    let mut roles = mapped_roles.to_vec();
-    if let Some(engine) = rbac.filter(|_| roles.is_empty()) {
-        roles = engine
-            .roles_for_user(role_subject(&user))
-            .await
-            .map_err(|err| {
-                error!(%err, user_id = user.id, "Failed to load local OAuth2 grants");
-                internal_login_error()
-            })?;
+    if let Some(engine) = rbac {
+        let roles = if mapped_roles.is_empty() {
+            engine.configured_roles_for_user(role_subject(&user))
+        } else {
+            mapped_roles
+        };
         if roles.is_empty() {
+            // Discard provisional users and links, but revoke tracked flags on an existing user.
+            pending.rollback().await.map_err(database_error)?;
+            sync_oauth_role_flags(&mut tx, user.id, &[]).await?;
+            tx.commit().await.map_err(database_error)?;
             return Err(deny(claims, Some(user.id), "no_roles"));
         }
+        sync_oauth_role_flags(&mut pending, user.id, roles).await?;
     }
+    pending.commit().await.map_err(database_error)?;
     tx.commit().await.map_err(database_error)?;
-    Ok((user, roles))
+    Ok(user)
+}
+
+async fn sync_oauth_role_flags(
+    conn: &mut PgConnection,
+    user_id: i32,
+    roles: &[String],
+) -> Result<(), Response> {
+    let has_role = |name: &str| roles.iter().any(|role| role.eq_ignore_ascii_case(name));
+    // Mark only elevations applied by OAuth so revocation preserves local grants.
+    sqlx::query(
+        r#"
+        UPDATE users SET
+            admin = $2 OR (admin AND NOT ('admin' = ANY(oauth2_granted_roles))),
+            user_manager = $3 OR (user_manager AND NOT ('user_manager' = ANY(oauth2_granted_roles))),
+            system_manager = $4 OR (system_manager AND NOT ('system_manager' = ANY(oauth2_granted_roles))),
+            oauth2_granted_roles = array_remove(ARRAY[
+                CASE WHEN $2 AND (NOT admin OR 'admin' = ANY(oauth2_granted_roles)) THEN 'admin' END,
+                CASE WHEN $3 AND (NOT user_manager OR 'user_manager' = ANY(oauth2_granted_roles))
+                    THEN 'user_manager' END,
+                CASE WHEN $4 AND (NOT system_manager OR 'system_manager' = ANY(oauth2_granted_roles))
+                    THEN 'system_manager' END
+            ], NULL::text)
+        WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .bind(has_role("admin"))
+    .bind(has_role("user_manager"))
+    .bind(has_role("system_manager"))
+    .execute(conn)
+    .await
+    .map_err(|err| {
+        tracing::warn!(%err, user_id, "Failed to synchronize OAuth2 user flags");
+        internal_login_error()
+    })?;
+    Ok(())
 }
 
 async fn first_login(

@@ -72,10 +72,11 @@ function ssoBar() {
   return [
     { text: "Single sign-on", link: "/sso/" },
     {
-      text: "Built-in OAuth2",
+      text: "OAuth2 providers",
       items: [
         { text: "Google", link: "/sso/google" },
         { text: "Microsoft Entra ID", link: "/sso/microsoft" },
+        { text: "Custom OpenID Connect", link: "/sso/generic-oidc" },
         { text: "Accounts and roles", link: "/sso/oauth-accounts" },
       ],
     },

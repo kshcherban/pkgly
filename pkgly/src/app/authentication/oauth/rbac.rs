@@ -1,4 +1,4 @@
-use ahash::{HashSet, HashSetExt};
+use ahash::{HashMap, HashSet, HashSetExt};
 
 use anyhow::Context;
 use casbin::{CoreApi, DefaultModel, Enforcer, MemoryAdapter, MgmtApi, RbacApi};
@@ -9,6 +9,7 @@ use crate::app::config::OAuth2CasbinConfig;
 
 pub struct OAuth2Rbac {
     enforcer: RwLock<Enforcer>,
+    configured_roles: HashMap<String, Vec<String>>,
 }
 
 impl OAuth2Rbac {
@@ -21,8 +22,18 @@ impl OAuth2Rbac {
             .await
             .context("Failed to initialize Casbin enforcer")?;
         load_inline_policy(&mut enforcer, &config.policy).await?;
+        let configured_roles = enforcer
+            .get_grouping_policy()
+            .into_iter()
+            .filter_map(|rule| rule.into_iter().next())
+            .map(|subject| {
+                let roles = enforcer.get_roles_for_user(&subject, None);
+                (subject, roles)
+            })
+            .collect();
         Ok(Self {
             enforcer: RwLock::new(enforcer),
+            configured_roles,
         })
     }
 
@@ -58,9 +69,11 @@ impl OAuth2Rbac {
             })
     }
 
-    pub async fn roles_for_user(&self, subject: &str) -> anyhow::Result<Vec<String>> {
-        let enforcer = self.enforcer.read().await;
-        Ok(enforcer.get_roles_for_user(subject, None))
+    /// Return explicit grants from the configured policy, excluding login-derived roles.
+    pub fn configured_roles_for_user(&self, subject: &str) -> &[String] {
+        self.configured_roles
+            .get(subject)
+            .map_or(&[], Vec::as_slice)
     }
 }
 

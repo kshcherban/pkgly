@@ -1,6 +1,6 @@
 # OAuth accounts and roles
 
-These rules apply to the built-in [Google](./google.md) and [Microsoft Entra ID](./microsoft.md) providers. Pkgly exchanges the authorization code using PKCE, validates the ID token, checks the local account and its roles, and issues a Pkgly session.
+These rules apply to the built-in [Google](./google.md), [Microsoft Entra ID](./microsoft.md), and [custom OIDC](./generic-oidc.md) providers. Pkgly exchanges the authorization code using PKCE, validates the ID token, checks the local account and its roles, and issues a Pkgly session.
 
 ## Linking OAuth identities to local accounts
 
@@ -13,7 +13,7 @@ On the first sign-in, Pkgly matches the provider's verified email to the local a
 
 ### Inspect, create, and remove links in PostgreSQL
 
-Use the exact issuer accepted by the built-in verifier. Google uses `https://accounts.google.com` and Microsoft uses `https://login.microsoftonline.com/common/v2.0`. Verify the local user ID and the provider-issued `sub` for this OAuth client before creating or correcting a link. The queries below take bound parameters in the order issuer (`$1`), subject (`$2`), and local user ID (`$3`).
+Use the exact issuer accepted by the built-in verifier. Google uses `https://accounts.google.com` and Microsoft uses `https://login.microsoftonline.com/common/v2.0`. For a custom provider, use its configured issuer. Verify the local user ID and the provider-issued `sub` for this OAuth client before creating or correcting a link. The queries below take bound parameters in the order issuer (`$1`), subject (`$2`), and local user ID (`$3`).
 
 To inspect both sides of a proposed link, including after an `identity_conflict` denial, run:
 
@@ -48,5 +48,5 @@ Configure grants in **Admin → System → Single Sign On → OAuth2 Providers**
 - To grant a local account a role, add a grouping rule to the existing policy, such as `g, alice@example.com, readonly`. The OAuth subject is the local account's stored email, or its username if the account has no email.
 - To grant a role through an identity provider, use **Group to role mappings**. Select the provider, enter the exact group ID or role from the ID token, and select the corresponding Pkgly roles. For example, an Entra app role named `Employee.ReadWrite.All` could map to `read/write`. The role suggestions come from the current Casbin policy.
 - Pkgly reads the token's `roles` and `groups` claims. For a Google token with neither, a verified email supplies the mapping value `group:<email>`. Workspace directory group membership requires a separate integration.
-- When a token maps to Pkgly roles, the callback synchronizes the account's Casbin grants and permission flags. When it has no mapping, the callback checks the account's existing grants. With Casbin enabled, an account with neither receives `no_roles`.
+- When a token maps to Pkgly roles, the callback synchronizes OAuth-owned permission flags. When it has no mapping, the callback checks the account's existing grants. With Casbin enabled, an account with neither receives `no_roles`.
 - Header-based SSO uses the same Casbin engine and applies its role claims under the local username. Deployments using both flows should account for both subject keys in their policy.
