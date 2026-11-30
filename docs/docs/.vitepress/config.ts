@@ -45,6 +45,7 @@ export default defineConfig({
       "/knowledge/": administrationBar(),
       "/repositoryTypes/": repositoryTypesBar(),
       "/cli/": cliBar(),
+      "/sso/": ssoBar(),
     },
   },
 });
@@ -62,6 +63,28 @@ function generalInfo() {
         { text: "Contributing", link: "/contributing" },
         { text: "CI Build Caching", link: "/ci" },
         { text: "Single Sign-On", link: "/sso/" },
+      ],
+    },
+  ];
+}
+
+function ssoBar() {
+  return [
+    { text: "Single sign-on", link: "/sso/" },
+    {
+      text: "Built-in OAuth2",
+      items: [
+        { text: "Google", link: "/sso/google" },
+        { text: "Microsoft Entra ID", link: "/sso/microsoft" },
+        { text: "Accounts and roles", link: "/sso/oauth-accounts" },
+      ],
+    },
+    {
+      text: "Upstream proxies",
+      items: [
+        { text: "Cloudflare Access", link: "/sso/cloudflare" },
+        { text: "Google Workspace via OAuth2 Proxy", link: "/sso/google-workspace-proxy" },
+        { text: "Proxy SSO settings", link: "/sso/proxy-sso" },
       ],
     },
   ];
