@@ -238,12 +238,19 @@ async fn exchange_token(
 }
 
 impl TestIssuer {
-    fn sign_token(&self, issuer: &str, nonce: &str, verified: Option<bool>, rotate_key: bool) {
+    fn sign_token(
+        &self,
+        issuer: &str,
+        nonce: &str,
+        verified: Option<bool>,
+        rotate_key: bool,
+        groups: &[&str],
+    ) {
         let now = Utc::now().timestamp();
         let mut claims = json!({
             "iss":issuer, "aud":"pkgly", "sub":"opaque", "iat":now, "exp":now+300,
             "nonce":nonce, "preferred_username":"second", "email":"first@example.com",
-            "name":"Standard user"
+            "name":"Standard user", "groups":groups
         });
         if let Some(verified) = verified {
             claims["email_verified"] = json!(verified);
@@ -385,6 +392,7 @@ async fn check_callback(db: &OAuthTestDb<'_>, issuer: &TestIssuer, attempt: Call
         snapshot.nonce.as_deref().unwrap(),
         verified,
         rotate_key,
+        &[],
     );
     // A new application instance has the database state and an empty memory store.
     let callback_root = tempfile::tempdir().unwrap();
@@ -496,7 +504,7 @@ async fn generic_oidc_callback_rejects_a_signed_token_with_the_wrong_nonce() {
         .unwrap();
     let (state, snapshot) = start_login(site, "company").await;
     let wrong_nonce = format!("{}-wrong", snapshot.nonce.unwrap());
-    issuer.sign_token(&issuer.url, &wrong_nonce, Some(true), false);
+    issuer.sign_token(&issuer.url, &wrong_nonce, Some(true), false, &[]);
 
     let (response, _) = finish_login(site.clone(), &state).await;
 
@@ -521,6 +529,7 @@ async fn generic_oidc_callback_rejects_a_repeated_login_attempt() {
         snapshot.nonce.as_deref().unwrap(),
         Some(true),
         false,
+        &[],
     );
 
     let (response, access) = finish_login(site.clone(), &state).await;
@@ -552,6 +561,7 @@ async fn generic_oidc_callback_denies_a_valid_identity_without_roles() {
         snapshot.nonce.as_deref().unwrap(),
         Some(true),
         false,
+        &[],
     );
 
     let (response, _) = finish_login(site.clone(), &state).await;
@@ -562,6 +572,253 @@ async fn generic_oidc_callback_denies_a_valid_identity_without_roles() {
         "/oauth/denied?reason=no_roles"
     );
     assert!(!response.headers().contains_key(SET_COOKIE));
+}
+
+async fn configure_group_role_test(site: &Pkgly, issuer: &TestIssuer, policy: &str) {
+    let mut settings = generic_settings(&issuer.url);
+    settings.casbin = Some(OAuth2CasbinConfig {
+        policy: policy.into(),
+        ..Default::default()
+    });
+    settings.group_role_mappings = vec![OAuth2GroupRoleMapping {
+        provider: "company".parse().unwrap(),
+        group: "pkgly-admins".into(),
+        roles: vec!["admin".into()],
+    }];
+    site.update_oauth2_settings(Some(settings)).await.unwrap();
+}
+
+async fn login_with_groups(
+    site: &Pkgly,
+    issuer: &TestIssuer,
+    groups: &[&str],
+) -> (Response, AccessLogContext) {
+    let (state, snapshot) = start_login(site, "company").await;
+    issuer.sign_token(
+        &issuer.url,
+        snapshot.nonce.as_deref().unwrap(),
+        Some(true),
+        false,
+        groups,
+    );
+    finish_login(site.clone(), &state).await
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_clears_admin_and_denies_login() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "").await;
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-admins"]).await;
+    assert_login_result(response, access, Some(first));
+    assert!(
+        UserSafeData::get_by_id(first, &site.database)
+            .await
+            .unwrap()
+            .unwrap()
+            .admin
+    );
+
+    let (denied, _) = login_with_groups(site, &issuer, &[]).await;
+    assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+    assert!(
+        !denied.headers().contains_key(SET_COOKIE),
+        "revoked grant issued a session"
+    );
+    assert_eq!(denied.headers()[LOCATION], "/oauth/denied?reason=no_roles");
+    assert!(
+        !UserSafeData::get_by_id(first, &site.database)
+            .await
+            .unwrap()
+            .unwrap()
+            .admin
+    );
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_preserves_explicit_casbin_grant() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "g, first@example.com, system_manager").await;
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-admins"]).await;
+    assert_login_result(response, access, Some(first));
+    assert!(
+        UserSafeData::get_by_id(first, &site.database)
+            .await
+            .unwrap()
+            .unwrap()
+            .admin
+    );
+
+    let (response, access) = login_with_groups(site, &issuer, &[]).await;
+    assert_login_result(response, access, Some(first));
+    let permissions = UserSafeData::get_by_id(first, &site.database)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!permissions.admin, "the removed group still grants admin");
+    assert!(permissions.system_manager, "the explicit grant was lost");
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_preserves_an_explicit_local_admin_update() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "").await;
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-admins"]).await;
+    assert_login_result(response, access, Some(first));
+    nr_core::user::permissions::UpdatePermissions {
+        admin: Some(true),
+        user_manager: None,
+        system_manager: None,
+        default_repository_actions: None,
+        repository_permissions: Default::default(),
+    }
+    .update_permissions(first, &site.database)
+    .await
+    .unwrap();
+
+    let (response, _) = login_with_groups(site, &issuer, &[]).await;
+    assert!(!response.headers().contains_key(SET_COOKIE));
+    assert_eq!(
+        response.headers()[LOCATION],
+        "/oauth/denied?reason=no_roles"
+    );
+    assert!(
+        UserSafeData::get_by_id(first, &site.database)
+            .await
+            .unwrap()
+            .unwrap()
+            .admin
+    );
+}
+
+async fn stored_user(site: &Pkgly, id: i32) -> UserSafeData {
+    UserSafeData::get_by_id(id, &site.database)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_clears_admin_after_restart() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "").await;
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-admins"]).await;
+    assert_login_result(response, access, Some(first));
+    assert!(stored_user(site, first).await.admin);
+
+    let root = tempfile::tempdir().unwrap();
+    let restarted = test_site(db.port, root.path()).await;
+    let (denied, _) = login_with_groups(&restarted, &issuer, &[]).await;
+    assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+    assert_eq!(denied.headers()[LOCATION], "/oauth/denied?reason=no_roles");
+    assert!(!denied.headers().contains_key(SET_COOKIE));
+    assert!(!stored_user(&restarted, first).await.admin);
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_keeps_the_role_from_the_remaining_group() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "").await;
+    let mut settings = site.oauth2_settings_raw().unwrap();
+    settings.group_role_mappings.push(OAuth2GroupRoleMapping {
+        provider: "company".parse().unwrap(),
+        group: "pkgly-managers".into(),
+        roles: vec!["system_manager".into()],
+    });
+    site.update_oauth2_settings(Some(settings)).await.unwrap();
+
+    let (response, access) =
+        login_with_groups(site, &issuer, &["pkgly-admins", "pkgly-managers"]).await;
+    assert_login_result(response, access, Some(first));
+    let before = stored_user(site, first).await;
+    assert!(before.admin && before.system_manager);
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-managers"]).await;
+    assert_login_result(response, access, Some(first));
+    let after = stored_user(site, first).await;
+    assert!(!after.admin);
+    assert!(after.system_manager);
+}
+
+#[tokio::test]
+async fn oauth_group_revocation_issues_no_session_if_permission_update_fails() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(site, &issuer, "g, first@example.com, system_manager").await;
+
+    let (response, access) = login_with_groups(site, &issuer, &["pkgly-admins"]).await;
+    assert_login_result(response, access, Some(first));
+    assert!(stored_user(site, first).await.admin);
+    sqlx::query("ALTER TABLE users ADD CONSTRAINT test_keep_admin CHECK (admin)")
+        .execute(&site.database)
+        .await
+        .unwrap();
+
+    let (response, _) = login_with_groups(site, &issuer, &[]).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key(SET_COOKIE));
+    let after = stored_user(site, first).await;
+    assert!(after.admin);
+    assert!(!after.system_manager);
+}
+
+#[tokio::test]
+async fn oauth_role_upgrade_preserves_existing_flags_without_granting_login() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let migrations = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/core/migrations"
+    )))
+    .await
+    .unwrap();
+    // Seed the account on the last schema before role ownership was tracked.
+    migrations
+        .undo(&db.site.database, 20261016120000)
+        .await
+        .unwrap();
+    let first = user(&db.site, "first", "first@example.com").await;
+    sqlx::query("UPDATE users SET admin = TRUE WHERE id = $1")
+        .bind(first)
+        .execute(&db.site.database)
+        .await
+        .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let upgraded = test_site(db.port, root.path()).await;
+    let issuer = TestIssuer::start().await;
+    configure_group_role_test(&upgraded, &issuer, "").await;
+    let (denied, _) = login_with_groups(&upgraded, &issuer, &[]).await;
+    assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+    assert_eq!(denied.headers()[LOCATION], "/oauth/denied?reason=no_roles");
+    assert!(!denied.headers().contains_key(SET_COOKIE));
+    assert!(stored_user(&upgraded, first).await.admin);
 }
 
 #[tokio::test]

@@ -108,6 +108,11 @@ The username comes from `preferred_username`, then `email`, then `sub`.
 Pkgly normalizes that value before its username lookup. Missing or false email verification does not permit an email match.
 Inactive accounts cannot obtain sessions. Keep automatic creation disabled when mapping existing accounts.
 
+When OAuth role enforcement is enabled, Pkgly uses the current provider's mapped roles.
+If no roles match, Pkgly checks the explicit Casbin grants.
+At the next OAuth callback, Pkgly removes elevated flags it previously granted through OAuth if no role still grants them.
+Pkgly preserves flags set by a local permission update. Flags from before this migration have no recorded source. If no explicit or mapped OAuth roles remain, the callback denies sign-in.
+
 ## Environment example: Authelia
 
 Authelia is one possible configured provider. Pkgly contains no Authelia-specific product behavior.

@@ -14,7 +14,6 @@ use axum::{
 use axum_extra::{TypedHeader, headers::UserAgent};
 use chrono::{DateTime, Duration, Utc};
 use nr_core::database::entities::user::{UserSafeData, UserType};
-use nr_core::user::permissions::UpdatePermissions;
 use oauth2::AuthorizationCode;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -377,110 +376,43 @@ pub async fn callback(
         &claim_groups,
         &oauth_settings.group_role_mappings,
     );
-    let has_mapped_roles = !mapped_roles.is_empty();
     let principal = build_principal(&claims);
     let subject_identifier = principal.email.as_deref().unwrap_or(&principal.username);
-
     let rbac = site.oauth2_rbac();
-    let mut existing_roles: Vec<String> = Vec::new();
-    if let Some(ref rbac_engine) = rbac {
-        match rbac_engine.roles_for_user(subject_identifier).await {
-            Ok(roles) => existing_roles = roles,
-            Err(err) => {
-                warn!(
-                    %err,
-                    provider = %exchange.provider,
-                    subject = subject_identifier,
-                    "Failed to load existing OAuth2 RBAC roles"
-                );
-            }
-        }
-    }
-    let has_existing_roles = !existing_roles.is_empty();
+    let configured_roles = rbac.as_ref().map_or(&[][..], |rbac| {
+        rbac.configured_roles_for_user(subject_identifier)
+    });
 
-    if rbac.is_some() && !has_mapped_roles && !has_existing_roles {
-        warn!(
-            provider = %exchange.provider,
-            subject = subject_identifier,
-            "OAuth2 login denied: no roles mapped for subject"
-        );
+    if rbac.is_some() && mapped_roles.is_empty() && configured_roles.is_empty() {
+        match find_oauth_user(&site, &principal).await {
+            Ok(Some(user)) => {
+                if let Err(response) = sync_oauth_role_flags(&site, user.id, &[]).await {
+                    return Ok(response);
+                }
+            }
+            Ok(None) => {}
+            Err(response) => return Ok(response),
+        }
         return Ok(oauth_denied_redirect("no_roles"));
     }
 
-    let rbac_enabled = rbac.is_some();
-
-    let mut user = match resolve_oauth_user(&site, &oauth_settings, &principal).await {
+    let user = match resolve_oauth_user(&site, &oauth_settings, &principal).await {
         Ok(user) => user,
         Err(response) => return Ok(response),
     };
-
     if !user.active {
         warn!(user_id = user.id, "Inactive user attempted OAuth2 login");
         return Ok(oauth_denied_redirect("inactive"));
     }
 
-    let email = user
-        .email
-        .as_ref()
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| user.username.to_string());
-    if existing_roles.is_empty() && subject_identifier != email {
-        if let Some(ref rbac_engine) = rbac {
-            match rbac_engine.roles_for_user(&email).await {
-                Ok(roles) => existing_roles = roles,
-                Err(err) => {
-                    warn!(
-                        %err,
-                        provider = %exchange.provider,
-                        subject = %email,
-                        "Failed to load existing OAuth2 RBAC roles for resolved email"
-                    );
-                }
-            }
-        }
-    }
-
-    if has_mapped_roles {
-        if let Err(err) = site.apply_oauth_roles(&email, &mapped_roles).await {
-            warn!(%err, user_id = user.id, "Failed to apply OAuth2 RBAC roles");
-        }
-    }
-
-    let effective_roles = if has_mapped_roles {
-        mapped_roles.clone()
-    } else {
-        existing_roles.clone()
-    };
-
-    let admin_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("admin"));
-    let user_manager_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("user_manager"));
-    let system_manager_role = effective_roles
-        .iter()
-        .any(|role| role.eq_ignore_ascii_case("system_manager"));
-
-    if rbac_enabled
-        && (!effective_roles.is_empty())
-        && (admin_role != user.admin
-            || user_manager_role != user.user_manager
-            || system_manager_role != user.system_manager)
-    {
-        let update = UpdatePermissions {
-            admin: Some(admin_role),
-            user_manager: Some(user_manager_role),
-            system_manager: Some(system_manager_role),
-            default_repository_actions: None,
-            repository_permissions: Default::default(),
-        };
-        if let Err(err) = update.update_permissions(user.id, &site.database).await {
-            warn!(%err, user_id = user.id, "Failed to synchronize OAuth2 user flags");
+    if rbac.is_some() {
+        let roles = if mapped_roles.is_empty() {
+            configured_roles
         } else {
-            user.admin = admin_role;
-            user.user_manager = user_manager_role;
-            user.system_manager = system_manager_role;
+            &mapped_roles
+        };
+        if let Err(response) = sync_oauth_role_flags(&site, user.id, roles).await {
+            return Ok(response);
         }
     }
 
@@ -543,11 +475,47 @@ fn resolve_base_url(site: &Pkgly) -> Option<String> {
     None
 }
 
-async fn resolve_oauth_user(
+async fn sync_oauth_role_flags(
     site: &Pkgly,
-    settings: &OAuth2Settings,
+    user_id: i32,
+    roles: &[String],
+) -> Result<(), Response> {
+    let has_role = |name: &str| roles.iter().any(|role| role.eq_ignore_ascii_case(name));
+    // Mark only elevations applied by OAuth so revocation preserves local grants.
+    sqlx::query_scalar::<_, i32>(
+        r#"
+        UPDATE users SET
+            admin = $2 OR (admin AND NOT ('admin' = ANY(oauth2_granted_roles))),
+            user_manager = $3 OR (user_manager AND NOT ('user_manager' = ANY(oauth2_granted_roles))),
+            system_manager = $4 OR (system_manager AND NOT ('system_manager' = ANY(oauth2_granted_roles))),
+            oauth2_granted_roles = array_remove(ARRAY[
+                CASE WHEN $2 AND (NOT admin OR 'admin' = ANY(oauth2_granted_roles)) THEN 'admin' END,
+                CASE WHEN $3 AND (NOT user_manager OR 'user_manager' = ANY(oauth2_granted_roles))
+                    THEN 'user_manager' END,
+                CASE WHEN $4 AND (NOT system_manager OR 'system_manager' = ANY(oauth2_granted_roles))
+                    THEN 'system_manager' END
+            ], NULL::text)
+        WHERE id = $1
+        RETURNING id
+        "#,
+    )
+    .bind(user_id)
+    .bind(has_role("admin"))
+    .bind(has_role("user_manager"))
+    .bind(has_role("system_manager"))
+    .fetch_one(&site.database)
+    .await
+    .map_err(|err| {
+        warn!(%err, user_id, "Failed to synchronize OAuth2 user flags");
+        internal_login_error()
+    })?;
+    Ok(())
+}
+
+async fn find_oauth_user(
+    site: &Pkgly,
     principal: &SsoPrincipal,
-) -> Result<UserSafeData, Response> {
+) -> Result<Option<UserSafeData>, Response> {
     if let Some(email) = principal.email.as_ref() {
         if !principal.email_verified {
             warn!(
@@ -557,7 +525,7 @@ async fn resolve_oauth_user(
             );
         } else {
             match UserSafeData::get_by_email(email, &site.database).await {
-                Ok(Some(user)) => return Ok(user),
+                Ok(Some(user)) => return Ok(Some(user)),
                 Ok(None) => {}
                 Err(err) => {
                     error!(%err, "Failed to lookup user by email during OAuth2 login");
@@ -568,12 +536,21 @@ async fn resolve_oauth_user(
     }
 
     match UserSafeData::get_by_username_or_email(&principal.username, &site.database).await {
-        Ok(Some(user)) => return Ok(user),
-        Ok(None) => {}
+        Ok(user) => Ok(user),
         Err(err) => {
             error!(%err, "Failed to lookup user by username during OAuth2 login");
-            return Err(internal_login_error());
+            Err(internal_login_error())
         }
+    }
+}
+
+async fn resolve_oauth_user(
+    site: &Pkgly,
+    settings: &OAuth2Settings,
+    principal: &SsoPrincipal,
+) -> Result<UserSafeData, Response> {
+    if let Some(user) = find_oauth_user(site, principal).await? {
+        return Ok(user);
     }
 
     if !settings.auto_create_users {
