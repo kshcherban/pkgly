@@ -91,6 +91,7 @@ fn oauth_denied_redirect_sets_location_header() {
 #[tokio::test]
 async fn oauth_identity_requires_verified_link_to_existing_account() {
     use crate::app::api::user::tests::{fresh_db, insert_user};
+    use tracing::instrument::WithSubscriber;
     let _guard = crate::test_support::DB_TEST_LOCK.lock().await;
     let db = fresh_db().await;
     let pool = db.pool();
@@ -111,9 +112,18 @@ async fn oauth_identity_requires_verified_link_to_existing_account() {
     })
     .await
     .unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish(),
+    );
     let resolve = |claims: IdTokenClaims| {
         let rbac = &rbac;
         async move { accounts::authorize(pool, &claims, false, Some(rbac), &[]).await }
+            .with_subscriber(subscriber.clone())
     };
     let denied = resolve(claims.clone()).await.unwrap_err();
     assert_eq!(
@@ -149,6 +159,27 @@ async fn oauth_identity_requires_verified_link_to_existing_account() {
         denied.headers()[LOCATION],
         "/oauth/denied?reason=identity_conflict"
     );
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    let events: Vec<serde_json::Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (reason, subject, user_id) in [
+        ("unverified_email", "stable-member-id", None),
+        ("identity_conflict", "different-subject", Some(member.id)),
+    ] {
+        assert!(
+            events.iter().any(|event| {
+                let fields = &event["fields"];
+                event["level"] == "WARN"
+                    && fields["reason"] == reason
+                    && fields["issuer"] == "https://accounts.google.com"
+                    && fields["subject"] == subject
+                    && fields["user_id"] == serde_json::json!(user_id)
+            }),
+            "missing denial log for {reason}"
+        );
+    }
 }
 
 #[tokio::test]

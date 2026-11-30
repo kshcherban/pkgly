@@ -108,27 +108,54 @@ In addition to trusting upstream SSO headers, Pkgly can act as an OAuth2 client 
 1. Open the Azure Portal and register an application under **Entra ID → App registrations**.
 2. Record the **Application (client) ID** and create a **Client secret**.
 3. Set a **Redirect URI** of type Web: `https://<your-domain>/api/user/oauth2/callback`.
-4. Decide which tenant scope to use. Pkgly accepts a specific tenant ID or `common` for multi-tenant sign-in.
+4. The tenant setting selects the authorization and token endpoints. The built-in verifier requires the exact issuer `https://login.microsoftonline.com/common/v2.0` and rejects tokens with a tenant-specific issuer before account lookup, including tokens obtained through the `common` endpoint.
 5. Grant the `openid`, `profile`, and `email` API permissions for the Microsoft Graph. Add the `GroupMember.Read.All` permission if you want group claims in the ID token.
 6. Paste the client information into the Pkgly OAuth2 configuration and, if desired, provide the tenant ID and additional scopes.
 
 ### Linking OAuth identities to local accounts
 
-On the first sign-in, Pkgly matches the provider's verified email to the local account and records the exact issuer (`iss`) and subject (`sub`). If automatic provisioning is enabled, an unmatched verified email can create a new account. Pkgly uses the preferred username as a suggested name for that account and assigns a suffix if the name is taken. Subsequent sign-ins use the stored identity link, including after the provider changes or omits the email.
+On the first sign-in, Pkgly matches the provider's verified email to the local account and records the exact issuer (`iss`) and subject (`sub`). If automatic provisioning is enabled, an unmatched verified email can create a new account. Pkgly uses the preferred username, email, or subject (in that order) to generate the local username and adds a suffix if it is taken. The display name comes from `name`, `given_name`, or email, with the generated username before any collision suffix as a fallback. Subsequent sign-ins use the stored identity link, including after the provider changes or omits the email.
 
-**Upgrade:** Accounts previously matched by username need a verified email match on their next OAuth sign-in or an explicit link. For a provider that omits `email_verified: true`, an administrator can pre-link the account in PostgreSQL. Verify the local user ID and the provider-issued subject for this client through your identity administration process, then insert the link using bound parameters:
+**When upgrading an existing deployment**
+
+- Users who previously matched by username need a verified email match on their next OAuth sign-in or an explicit link.
+- Check Casbin `g` rules keyed by provider email. If that email differs from the local account's stored email, change the OAuth grant to use the local email (or local username for an account without email). A user relying solely on the old key will receive `no_roles`.
+
+#### Inspect, create, and remove links in PostgreSQL
+
+Use the exact issuer accepted by the built-in verifier. Google uses `https://accounts.google.com` and Microsoft uses `https://login.microsoftonline.com/common/v2.0`. Verify the local user ID and the provider-issued `sub` for this OAuth client before creating or correcting a link. The queries below take bound parameters in the order issuer (`$1`), subject (`$2`), and local user ID (`$3`).
+
+To inspect both sides of a proposed link, including after an `identity_conflict` denial, run:
 
 ```sql
-INSERT INTO oauth_identities (issuer, subject, user_id) VALUES ($1, $2, $3);
+SELECT i.issuer, i.subject, i.user_id, u.username
+FROM oauth_identities AS i
+JOIN users AS u ON u.id = i.user_id
+WHERE i.issuer = $1 AND (i.subject = $2 OR i.user_id = $3);
 ```
 
-Each issuer can link one subject to a given local user. Inactive users and users without the required RBAC grants remain ineligible to sign in.
+Each subject can link to one user per issuer, and each user can link to one subject per issuer. To pre-link a verified identity, including when the provider omits `email_verified: true`, run:
+
+```sql
+INSERT INTO oauth_identities (issuer, subject, user_id)
+VALUES ($1, $2, $3);
+```
+
+To unlink, use the three values from the inspected row:
+
+```sql
+DELETE FROM oauth_identities
+WHERE issuer = $1 AND subject = $2 AND user_id = $3
+RETURNING issuer, subject, user_id;
+```
+
+To correct a stale link, remove the confirmed stale row and insert the verified replacement in one transaction. Check the returned row before committing. Unlinking affects future identity lookup. Existing sessions keep their normal lifetime, and a later verified-email sign-in can link the account again.
 
 ### Mapping Provider Roles to Casbin Policies
 
 - The OAuth2 callback inspects the `roles` and `groups` claims in the ID token.
 - Microsoft Entra can emit security groups or application roles. Google typically requires an external process to supply group membership; Pkgly falls back to `group:<email>` when none are present.
-- Any roles discovered are synchronized with the configured Casbin model/policy. Pkgly uses the local account’s stored email (or its username when it has no email) as the Casbin subject and rewrites its group membership before each session.
+- Any roles discovered are synchronized with the configured Casbin model/policy. Pkgly uses the local account’s stored email (or its username when it has no email) as the Casbin subject and rewrites its group membership when the token maps to roles. Header-based SSO uses the same Casbin engine and applies its role claims under the local username. Deployments using both flows should account for both subject keys in their policy.
 - In the UI you can add *Group to role mappings* that translate provider group IDs into Pkgly roles (for example mapping `Employee.ReadWrite.All` to the `read/write` Casbin role). Mappings are applied in addition to the raw roles in the token, so you can keep both coarse and fine-grained assignments.
 - Pkgly exposes every role it finds in the current Casbin policy as auto-complete suggestions when you edit the mapping list. That list is generated directly from the policy stored in the database.
 

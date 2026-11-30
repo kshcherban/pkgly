@@ -39,6 +39,8 @@ const reasonMessage = computed(() => {
       return "First sign-in requires a verified email or an identity link from your administrator.";
     case "identity_conflict":
       return "Pkgly could not link this identity. Ask your administrator to check the account link.";
+    case "invalid_username":
+      return "Pkgly could not generate a valid local username. Ask your administrator to link your account.";
     case "invalid_email":
       return "Your provider email cannot be used to create a Pkgly account. Contact your administrator.";
     case "no_account":

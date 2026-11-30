@@ -514,7 +514,13 @@ pub async fn callback(
             .set_roles_for_user(accounts::role_subject(&user), &mapped_roles)
             .await
         {
-            error!(%err, user_id = user.id, "Failed to apply OAuth2 RBAC roles");
+            error!(
+                %err,
+                issuer = claims.iss.as_str(),
+                subject = claims.sub.as_str(),
+                user_id = user.id,
+                "OAuth2 account link committed, Casbin role synchronization failed before session creation"
+            );
             return Ok(internal_login_error());
         }
     }
@@ -543,7 +549,14 @@ pub async fn callback(
             repository_permissions: Default::default(),
         };
         if let Err(err) = update.update_permissions(user.id, &site.database).await {
-            error!(%err, user_id = user.id, "Failed to synchronize OAuth2 user flags");
+            error!(
+                %err,
+                issuer = claims.iss.as_str(),
+                subject = claims.sub.as_str(),
+                user_id = user.id,
+                mapped_roles_applied = !mapped_roles.is_empty(),
+                "OAuth2 account link committed, local permission synchronization failed before session creation"
+            );
             return Ok(internal_login_error());
         } else {
             user.admin = admin_role;

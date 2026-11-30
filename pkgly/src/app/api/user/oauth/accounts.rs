@@ -1,9 +1,12 @@
 // ABOUTME: Resolves verified OAuth identities to local accounts in PostgreSQL.
-// ABOUTME: Commits account links and provisioning only after local role checks.
+// ABOUTME: Commits eligible account links before the callback synchronizes roles and issues a session.
 use axum::response::Response;
-use nr_core::{database::entities::user::UserSafeData, user::Email};
+use nr_core::{
+    database::entities::user::UserSafeData,
+    user::{Email, Username},
+};
 use sqlx::{PgConnection, PgPool};
-use tracing::error;
+use tracing::{error, warn};
 
 use super::super::sso::generate_username_candidate;
 use super::{
@@ -25,7 +28,7 @@ pub(super) async fn authorize(
     mapped_roles: &[String],
 ) -> Result<(UserSafeData, Vec<String>), Response> {
     if claims.sub.is_empty() {
-        return Err(oauth_denied_redirect("identity_conflict"));
+        return Err(deny(claims, None, "identity_conflict"));
     }
     let mut tx = pool.begin().await.map_err(database_error)?;
     let linked: Option<UserSafeData> = sqlx::query_as(
@@ -41,12 +44,12 @@ pub(super) async fn authorize(
         Some(user) => user,
         None => {
             let user = first_login(&mut tx, claims, auto_create).await?;
-            bind_identity(&mut tx, &claims.iss, &claims.sub, user.id).await?;
+            bind_identity(&mut tx, claims, user.id).await?;
             user
         }
     };
     if !user.active {
-        return Err(oauth_denied_redirect("inactive"));
+        return Err(deny(claims, Some(user.id), "inactive"));
     }
     let mut roles = mapped_roles.to_vec();
     if let Some(engine) = rbac.filter(|_| roles.is_empty()) {
@@ -58,7 +61,7 @@ pub(super) async fn authorize(
                 internal_login_error()
             })?;
         if roles.is_empty() {
-            return Err(oauth_denied_redirect("no_roles"));
+            return Err(deny(claims, Some(user.id), "no_roles"));
         }
     }
     tx.commit().await.map_err(database_error)?;
@@ -74,7 +77,7 @@ async fn first_login(
         .email
         .as_deref()
         .filter(|_| claims.email_verified == Some(true))
-        .ok_or_else(|| oauth_denied_redirect("unverified_email"))?;
+        .ok_or_else(|| deny(claims, None, "unverified_email"))?;
     let principal = build_principal(claims);
     for attempt in 0..=20 {
         if let Some(user) = sqlx::query_as("SELECT * FROM users WHERE email = $1 FOR UPDATE")
@@ -86,11 +89,12 @@ async fn first_login(
             return Ok(user);
         }
         if !auto_create {
-            return Err(oauth_denied_redirect("no_account"));
+            return Err(deny(claims, None, "no_account"));
         }
         let email =
-            Email::new(email.to_owned()).map_err(|_| oauth_denied_redirect("invalid_email"))?;
-        let username = generate_username_candidate(&principal.username, attempt);
+            Email::new(email.to_owned()).map_err(|_| deny(claims, None, "invalid_email"))?;
+        let username = Username::new(generate_username_candidate(&principal.username, attempt))
+            .map_err(|_| deny(claims, None, "invalid_username"))?;
         // Recheck the email after a concurrent insert, or try the next available username.
         if let Some(user) = sqlx::query_as(
             "INSERT INTO users (name, username, email) VALUES ($1, $2, $3)
@@ -106,21 +110,20 @@ async fn first_login(
             return Ok(user);
         }
     }
-    Err(oauth_denied_redirect("identity_conflict"))
+    Err(deny(claims, None, "identity_conflict"))
 }
 
 async fn bind_identity(
     conn: &mut PgConnection,
-    issuer: &str,
-    subject: &str,
+    claims: &IdTokenClaims,
     user_id: i32,
 ) -> Result<(), Response> {
     let result = sqlx::query(
         "INSERT INTO oauth_identities (issuer, subject, user_id) VALUES ($1, $2, $3)
          ON CONFLICT DO NOTHING",
     )
-    .bind(issuer)
-    .bind(subject)
+    .bind(&claims.iss)
+    .bind(&claims.sub)
     .bind(user_id)
     .execute(&mut *conn)
     .await
@@ -129,16 +132,27 @@ async fn bind_identity(
         let linked: Option<i32> = sqlx::query_scalar(
             "SELECT user_id FROM oauth_identities WHERE issuer = $1 AND subject = $2",
         )
-        .bind(issuer)
-        .bind(subject)
+        .bind(&claims.iss)
+        .bind(&claims.sub)
         .fetch_optional(conn)
         .await
         .map_err(database_error)?;
         if linked != Some(user_id) {
-            return Err(oauth_denied_redirect("identity_conflict"));
+            return Err(deny(claims, Some(user_id), "identity_conflict"));
         }
     }
     Ok(())
+}
+
+fn deny(claims: &IdTokenClaims, user_id: Option<i32>, reason: &'static str) -> Response {
+    warn!(
+        issuer = claims.iss.as_str(),
+        subject = claims.sub.as_str(),
+        user_id,
+        reason,
+        "OAuth2 login denied"
+    );
+    oauth_denied_redirect(reason)
 }
 
 fn database_error(err: sqlx::Error) -> Response {
