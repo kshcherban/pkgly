@@ -2,8 +2,8 @@
 members = ["crates/*", "pkgly"]
 resolver = "3"
 [workspace.package]
-version = "0.1.3"
-authors = ["Konstantin Shcherban <insider@sudoers.dev>"]
+version = "0.2.0"
+authors = ["Konstantin Scherban <insider@sudoers.dev>"]
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/kshcherban/pkgly"

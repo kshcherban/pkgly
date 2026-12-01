@@ -1,7 +1,7 @@
 # ABOUTME: Helm chart metadata for Pkgly - Universal artifact repository.
 # ABOUTME: Defines chart version and package metadata.
 apiVersion: v2
-appVersion: 0.1.3
+appVersion: 0.2.0
 description: Pkgly - Universal artifact repository supporting various packages
 home: https://github.com/kshcherban/pkgly
 keywords:
