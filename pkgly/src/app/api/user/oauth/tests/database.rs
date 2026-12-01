@@ -1,7 +1,10 @@
 use super::*;
-use crate::app::config::{Mode, OAuth2CasbinConfig, SecuritySettings, SiteSetting};
+use crate::app::config::{Mode, OAuth2CasbinConfig, OAuth2Settings, SecuritySettings, SiteSetting};
 use nr_core::{
-    database::{DatabaseConfig, entities::user::NewUserRequest},
+    database::{
+        DatabaseConfig,
+        entities::user::{NewUserRequest, UserSafeData, UserType},
+    },
     user::{Email, Username},
 };
 use serde_json::json;
@@ -294,7 +297,7 @@ async fn generic_oidc_callback_uses_saved_state_and_resolves_existing_accounts()
     let db = OAuthTestDb::start(&docker).await;
     let site = &db.site;
     let first = user(site, "first", "first@example.com").await;
-    let second = user(site, "second", "second@example.com").await;
+    user(site, "second", "second@example.com").await;
     let issuer = TestIssuer::start().await;
     let mut settings = generic_settings(&issuer.url);
     site.update_oauth2_settings(Some(settings.clone()))
@@ -322,11 +325,11 @@ async fn generic_oidc_callback_uses_saved_state_and_resolves_existing_accounts()
             0,
             "client_secret_post",
             Some(false),
-            Some(second),
+            Some(first),
             false,
             false,
         ),
-        (0, "client_secret_basic", None, Some(second), false, false),
+        (0, "client_secret_basic", None, Some(first), false, false),
         (0, "client_secret_post", Some(true), None, false, false),
         (
             1,
@@ -826,15 +829,10 @@ async fn oauth_account_creation_rejects_unknown_or_unverified_identities() {
     let docker = Cli::default();
     let db = OAuthTestDb::start(&docker).await;
     let site = &db.site;
-    let settings = OAuth2Settings::default();
-    let unknown = SsoPrincipal {
-        username: "missing".into(),
-        email: Some("missing@example.com".into()),
-        email_verified: true,
-        display_name: "Missing".into(),
-        roles: vec![],
-    };
-    let denied = resolve_oauth_user(site, &settings, &unknown)
+    let mut claims: IdTokenClaims = serde_json::from_value(json!({
+        "iss":"https://issuer.example", "sub":"missing", "email":"missing@example.com", "email_verified":true
+    })).unwrap();
+    let denied = accounts::authorize(&site.database, &claims, false, None, &[])
         .await
         .unwrap_err();
     assert!(
@@ -843,11 +841,8 @@ async fn oauth_account_creation_rejects_unknown_or_unverified_identities() {
             .unwrap()
             .contains("no_account")
     );
-    let mut creation = settings.clone();
-    creation.auto_create_users = true;
-    let mut unverified = unknown;
-    unverified.email_verified = false;
-    let denied = resolve_oauth_user(site, &creation, &unverified)
+    claims.email_verified = Some(false);
+    let denied = accounts::authorize(&site.database, &claims, true, None, &[])
         .await
         .unwrap_err();
     assert!(

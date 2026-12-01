@@ -112,7 +112,7 @@ fn sample_me_with_session() -> MeWithSession {
     MeWithSession::from((sample_session(), sample_user()))
 }
 
-struct TestDb {
+pub(super) struct TestDb {
     pool: PgPool,
     port: u16,
     _container: Container<'static, GenericImage>,
@@ -120,7 +120,7 @@ struct TestDb {
 }
 
 impl TestDb {
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         &self.pool
     }
 }
@@ -159,7 +159,7 @@ async fn start_postgres() -> TestDb {
     );
 }
 
-async fn fresh_db() -> TestDb {
+pub(super) async fn fresh_db() -> TestDb {
     let db = start_postgres().await;
     run_migrations(db.pool()).await.expect("run migrations");
     db
@@ -192,7 +192,7 @@ async fn test_site(db: &TestDb, root: &std::path::Path) -> Pkgly {
     .expect("create site")
 }
 
-async fn insert_user(
+pub(super) async fn insert_user(
     pool: &PgPool,
     name: &str,
     username: &str,

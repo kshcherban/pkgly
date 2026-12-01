@@ -49,6 +49,7 @@ wait_for_server 60
 assert_spa_refresh "/page/repository/22222222-0000-0000-0000-000000000001"
 assert_spa_refresh "/admin/repository/22222222-0000-0000-0000-000000000001"
 assert_spa_refresh "/admin/user/1"
+assert_spa_refresh "/oauth/denied?reason=unverified_email"
 assert_spa_refresh "/admin/system/sso"
 assert_spa_refresh "/admin/system/webhooks"
 assert_spa_refresh "/browse/22222222-0000-0000-0000-000000000001/packages"

@@ -96,17 +96,7 @@ Login state is valid for five minutes. Pkgly deletes the row atomically before e
 When Pkgly saves a new OAuth login attempt, it also deletes unused rows older than 15 minutes.
 Relevant provider or callback changes reject pending logins. Start a new login after changing configuration.
 
-Pkgly preserves its existing account lookup:
-
-1. Match email when `email_verified` is boolean `true`.
-2. Otherwise, use the existing username lookup and normalization.
-3. Deny an unmatched identity when automatic creation is disabled.
-4. Apply existing creation guards when automatic creation is enabled.
-
-A verified email match wins over a different username match.
-The username comes from `preferred_username`, then `email`, then `sub`.
-Pkgly normalizes that value before its username lookup. Missing or false email verification does not permit an email match.
-Inactive accounts cannot obtain sessions. Keep automatic creation disabled when mapping existing accounts.
+Custom providers use the same [OAuth account linking and role rules](./oauth-accounts.md) as the built-in providers. First sign-in requires a verified email match, authorized provisioning, or an explicit link. Returning users are identified by issuer and subject.
 
 When OAuth role enforcement is enabled, Pkgly uses the current provider's mapped roles.
 If no roles match, Pkgly checks the explicit Casbin grants.
