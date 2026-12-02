@@ -353,12 +353,8 @@ impl LocationMeta {
         span.record("created", !meta_path.exists());
 
         let bytes = postcard::to_allocvec(self)?;
-        let file_name = meta_path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid meta file name"))?;
         let tmp_name = format!(
-            "{file_name}.tmp-{}.{}",
+            "{PKGLY_REPO_META_FILE}.tmp-{}.{}",
             Uuid::new_v4(),
             PKGLY_REPO_META_EXTENSION
         );
