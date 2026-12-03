@@ -2,7 +2,7 @@
 members = ["crates/*", "pkgly"]
 resolver = "3"
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Konstantin Scherban <insider@sudoers.dev>"]
 edition = "2024"
 license = "MIT"
