@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     StaticStorageFactory, StorageConfig, StorageConfigInner, StorageTypeConfig,
-    fs::FileContent,
+    fs::{FileContent, FileType, generate_from_bytes},
     local::{LocalConfig, LocalStorageFactory, LocalStorageInner},
     testing::storage::TestingStorage,
 };
@@ -253,6 +253,49 @@ async fn metadata_updates_wait_instead_of_dropping() -> anyhow::Result<()> {
     let seen = receiver_task.await.unwrap();
     assert!(seen.contains(&target));
     assert!(seen.contains(&parent));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_long_file_names_save_meta_and_report_information() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let storage =
+        <LocalStorageFactory as StaticStorageFactory>::create_storage_from_config(StorageConfig {
+            storage_config: StorageConfigInner::test_config(),
+            type_config: StorageTypeConfig::Local(LocalConfig {
+                path: temp.path().to_path_buf(),
+            }),
+        })
+        .await?;
+
+    let repository = Uuid::new_v4();
+    let wheel_name = format!("{}-1.0.0-py3-none-any.whl", "a".repeat(200));
+    assert_eq!(wheel_name.len(), 223, "fixture name matches issue #30");
+    let location = StoragePath::from(wheel_name);
+    let file_path = storage.get_path(&repository, &location);
+    std::fs::create_dir_all(file_path.parent().expect("artifact parent"))?;
+    let payload = b"cached wheel payload";
+    std::fs::write(&file_path, payload)?;
+
+    let meta_path = file_path.with_extension("whl.nr-meta");
+    assert!(!meta_path.exists(), "fixture starts without a sidecar");
+
+    for lookup in 0..2 {
+        let info = storage
+            .get_file_information(repository, &location)
+            .await?
+            .expect("cached artifact should exist");
+        let FileType::File(file) = info.file_type else {
+            panic!("wheel should be a file (lookup {lookup})");
+        };
+        assert_eq!(file.file_size, payload.len() as u64);
+        assert_eq!(file.file_hash, generate_from_bytes(payload));
+        assert!(
+            meta_path.exists(),
+            "sidecar should exist after lookup {lookup}"
+        );
+    }
 
     Ok(())
 }
