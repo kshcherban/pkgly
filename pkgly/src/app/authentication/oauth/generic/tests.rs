@@ -46,8 +46,7 @@ fn generic_oidc_metadata_requires_exact_issuer_and_supported_options() {
     }
 }
 
-#[test]
-fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
+fn signing_material() -> (jsonwebtoken::EncodingKey, jsonwebtoken::DecodingKey) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rsa::{
         RsaPrivateKey, pkcs1::EncodeRsaPrivateKey, rand_core::OsRng, traits::PublicKeyParts,
@@ -60,6 +59,21 @@ fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
         &URL_SAFE_NO_PAD.encode(private.e().to_bytes_be()),
     )
     .unwrap();
+    (encoding, decoding)
+}
+
+fn sign(encoding: &jsonwebtoken::EncodingKey, claims: &serde_json::Value) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        claims,
+        encoding,
+    )
+    .unwrap()
+}
+
+#[test]
+fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
+    let (encoding, decoding) = signing_material();
     let config = OAuth2GenericConfig {
         issuer: "https://issuer.example".into(),
         client_id: "pkgly".into(),
@@ -67,15 +81,8 @@ fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
     };
     let now = chrono::Utc::now().timestamp();
     let valid = json!({"iss":config.issuer,"aud":"pkgly","sub":"user","iat":now,"exp":now+300,"nonce":"saved"});
-    let sign = |claims: &serde_json::Value| {
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
-            claims,
-            &encoding,
-        )
-        .unwrap()
-    };
-    assert!(verify_claims(&sign(&valid), &decoding, &config, "saved").is_ok());
+    let sign_claims = |claims: &serde_json::Value| sign(&encoding, claims);
+    assert!(verify_claims(&sign_claims(&valid), &decoding, &config, "saved").is_ok());
     for (field, value) in [
         ("iss", json!("https://other.example")),
         ("aud", json!("other")),
@@ -89,7 +96,7 @@ fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
         let mut claims = valid.clone();
         claims[field] = value;
         assert!(
-            verify_claims(&sign(&claims), &decoding, &config, "saved").is_err(),
+            verify_claims(&sign_claims(&claims), &decoding, &config, "saved").is_err(),
             "{field}"
         );
     }
@@ -97,13 +104,13 @@ fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
         let mut claims = valid.clone();
         claims.as_object_mut().unwrap().remove(field);
         assert!(
-            verify_claims(&sign(&claims), &decoding, &config, "saved").is_err(),
+            verify_claims(&sign_claims(&claims), &decoding, &config, "saved").is_err(),
             "missing {field}"
         );
     }
     let mut claims = valid.clone();
     claims["aud"] = json!(["pkgly"]);
-    assert!(verify_claims(&sign(&claims), &decoding, &config, "saved").is_ok());
+    assert!(verify_claims(&sign_claims(&claims), &decoding, &config, "saved").is_ok());
     let wrong = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
         &valid,
@@ -111,15 +118,79 @@ fn generic_oidc_signed_tokens_require_signature_nonce_and_identity_claims() {
     )
     .unwrap();
     assert!(verify_claims(&wrong, &decoding, &config, "saved").is_err());
-    let bad_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
-    let bad = jsonwebtoken::EncodingKey::from_rsa_der(bad_key.to_pkcs1_der().unwrap().as_bytes());
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
-        &valid,
-        &bad,
-    )
-    .unwrap();
+    let (bad, _) = signing_material();
+    let token = sign(&bad, &valid);
     assert!(verify_claims(&token, &decoding, &config, "saved").is_err());
+}
+
+#[test]
+fn generic_oidc_signed_tokens_accept_trusted_zitadel_audiences() {
+    let (encoding, decoding) = signing_material();
+    let now = chrono::Utc::now().timestamp();
+    let mut config = OAuth2GenericConfig {
+        issuer: "https://issuer.example".into(),
+        client_id: "client".into(),
+        ..Default::default()
+    };
+    let claims = |aud: serde_json::Value, azp: Option<serde_json::Value>| {
+        let mut claims = json!({"iss":"https://issuer.example","aud":aud,"sub":"user","iat":now,"exp":now+300,"nonce":"saved"});
+        if let Some(azp) = azp {
+            claims["azp"] = azp;
+        }
+        claims
+    };
+    let verify = |config: &OAuth2GenericConfig, claims: serde_json::Value| {
+        verify_claims(&sign(&encoding, &claims), &decoding, config, "saved")
+    };
+    // Zitadel emits the project and application IDs beside the client ID.
+    let zitadel = || {
+        claims(
+            json!(["client", "project-id", "extra-application"]),
+            Some(json!("client")),
+        )
+    };
+    assert!(verify(&config, zitadel()).is_err());
+    config.trusted_audiences = vec!["project-id".into(), "extra-application".into()];
+    assert!(verify(&config, zitadel()).is_ok());
+
+    // Single-audience tokens keep working when the allowlist is configured.
+    assert!(verify(&config, claims(json!("client"), None)).is_ok());
+    assert!(verify(&config, claims(json!(["client"]), Some(json!("client")))).is_ok());
+    assert!(
+        verify(
+            &config,
+            claims(json!(["client", "project-id"]), Some(json!("client")))
+        )
+        .is_ok()
+    );
+
+    // Every extra audience must exactly match an explicitly trusted entry.
+    for aud in [
+        json!(["client", "untrusted"]),
+        json!(["client", "project-id "]),
+        json!(["project-id", "extra-application"]),
+        json!(["client", 42]),
+        json!([]),
+        json!("other"),
+        json!({"client": true}),
+    ] {
+        assert!(
+            verify(&config, claims(aud.clone(), Some(json!("client")))).is_err(),
+            "{aud}"
+        );
+    }
+
+    // Multi-audience tokens must name the client ID as the authorized party.
+    for azp in [None, Some(json!("other")), Some(json!(42))] {
+        assert!(
+            verify(
+                &config,
+                claims(json!(["client", "project-id"]), azp.clone())
+            )
+            .is_err(),
+            "{azp:?}"
+        );
+    }
 }
 
 #[tokio::test]

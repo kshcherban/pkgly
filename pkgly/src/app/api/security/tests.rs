@@ -820,6 +820,181 @@ fn generic_oidc_requires_explicit_secret_for_credential_binding_changes() {
 }
 
 #[test]
+fn generic_oidc_admin_preserves_trusted_audiences_exactly() {
+    let current: OAuth2Settings = serde_json::from_value(json!({"generic_providers":[{
+        "id":"company", "display_name":"Company", "issuer":"https://id.example", "client_id":"pkgly",
+        "client_secret":"secret", "trusted_audiences":["project-id"],
+        "endpoints":{"authorization_url":"https://id.example/auth","token_url":"https://id.example/token","jwks_url":"https://keys.example/jwks"}
+    }]})).unwrap();
+    let base = json!({"enabled":true,"login_path":"/api/user/oauth2/login","callback_path":"/api/user/oauth2/callback","auto_create_users":false});
+    let mut provider = serde_json::to_value(&current.generic_providers[0]).unwrap();
+    provider.as_object_mut().unwrap().remove("client_secret");
+    let merge = |provider: Value| {
+        let mut payload = base.clone();
+        payload["generic_providers"] = json!([provider]);
+        merge_oauth2_settings(Some(&current), serde_json::from_value(payload).unwrap()).unwrap()
+    };
+
+    // An omitted or explicitly empty list clears the saved entries.
+    let mut omitted = provider.clone();
+    omitted.as_object_mut().unwrap().remove("trusted_audiences");
+    let mut empty = provider.clone();
+    empty["trusted_audiences"] = json!([]);
+    for cleared in [omitted, empty] {
+        let merged = merge(cleared);
+        assert!(merged.generic_providers[0].trusted_audiences.is_empty());
+        let stored = serde_json::to_value(&merged.generic_providers[0]).unwrap();
+        assert!(stored.get("trusted_audiences").is_none());
+        let response = serde_json::to_value(build_oauth2_response(&merged)).unwrap();
+        assert_eq!(
+            response["generic_providers"][0]["trusted_audiences"],
+            json!([])
+        );
+    }
+
+    // Entries reach storage byte for byte, including spaces and commas.
+    let exact = json!(["https://sso.example.com/a,b", " project-id "]);
+    let mut preserved = provider.clone();
+    preserved["trusted_audiences"] = exact.clone();
+    let merged = merge(preserved);
+    assert_eq!(
+        merged.generic_providers[0].trusted_audiences,
+        vec!["https://sso.example.com/a,b", " project-id "]
+    );
+    let stored = serde_json::to_value(&merged.generic_providers[0]).unwrap();
+    assert_eq!(stored["trusted_audiences"], exact);
+    let response = serde_json::to_value(build_oauth2_response(&merged)).unwrap();
+    assert_eq!(response["generic_providers"][0]["trusted_audiences"], exact);
+
+    // Blank entries are rejected instead of silently trimmed or dropped.
+    for blank in [json!([""]), json!(["  "]), json!(["project-id", ""])] {
+        let mut invalid = provider.clone();
+        invalid["trusted_audiences"] = blank.clone();
+        let mut payload = base.clone();
+        payload["generic_providers"] = json!([invalid]);
+        let error = merge_oauth2_settings(Some(&current), serde_json::from_value(payload).unwrap())
+            .unwrap_err();
+        assert!(error.contains("blank"), "{blank}: {error}");
+    }
+
+    // Retaining the saved secret keeps the allowlist intact.
+    let mut retained = provider;
+    retained["trusted_audiences"] = json!(["project-id", "application-id"]);
+    let merged = merge(retained);
+    assert_eq!(merged.generic_providers[0].client_secret, "secret");
+    assert_eq!(
+        merged.generic_providers[0].trusted_audiences,
+        vec!["project-id", "application-id"]
+    );
+}
+
+#[tokio::test]
+async fn oauth2_admin_persists_trusted_audiences_across_restarts() {
+    let _lock = DB_TEST_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let site = build_site(&db, root.path(), SecuritySettings::default()).await;
+    let manager_id = insert_user(db.pool(), true).await;
+
+    let payload = |trusted: Value, secret: Value| {
+        json!({
+            "enabled": false,
+            "login_path": "/api/user/oauth2/login",
+            "callback_path": "/api/user/oauth2/callback",
+            "auto_create_users": false,
+            "generic_providers": [{
+                "id": "zitadel",
+                "display_name": "Zitadel",
+                "enabled": false,
+                "issuer": "https://zitadel.example",
+                "client_id": "pkgly-client",
+                "client_secret": secret,
+                "scopes": ["openid"],
+                "trusted_audiences": trusted,
+                "endpoints": {
+                    "authorization_url": "https://zitadel.example/oauth/v2/authorize",
+                    "token_url": "https://zitadel.example/oauth/v2/token",
+                    "jwks_url": "https://zitadel.example/oauth/v2/keys"
+                }
+            }]
+        })
+    };
+    let put = |payload: Value| {
+        request_with_auth(
+            Method::PUT,
+            "/oauth2",
+            manager_id,
+            Body::from(payload.to_string()),
+        )
+    };
+
+    let router = security_routes().with_state(site.clone());
+    let saved = router
+        .clone()
+        .oneshot(put(payload(
+            json!(["https://sso.example.com/a,b", "project-id"]),
+            json!("zitadel-secret"),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    drop(router);
+    site.close().await;
+
+    // A restarted server serves the saved allowlist.
+    let restarted = build_site(&db, root.path(), SecuritySettings::default()).await;
+    let router = security_routes().with_state(restarted.clone());
+    let get = || request_with_auth(Method::GET, "/oauth2", manager_id, Body::empty());
+    let settings = body_json(router.clone().oneshot(get()).await.unwrap()).await;
+    assert_eq!(
+        settings["generic_providers"][0]["trusted_audiences"],
+        json!(["https://sso.example.com/a,b", "project-id"])
+    );
+    assert_eq!(
+        settings["generic_providers"][0]["client_secret_configured"],
+        true
+    );
+
+    // A blank secret field keeps the saved secret and allowlist.
+    let retained = router
+        .clone()
+        .oneshot(put(payload(
+            json!(["https://sso.example.com/a,b", "project-id"]),
+            Value::Null,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(retained.status(), StatusCode::NO_CONTENT);
+    let settings = body_json(router.clone().oneshot(get()).await.unwrap()).await;
+    assert_eq!(
+        settings["generic_providers"][0]["client_secret_configured"],
+        true
+    );
+    assert_eq!(
+        settings["generic_providers"][0]["trusted_audiences"],
+        json!(["https://sso.example.com/a,b", "project-id"])
+    );
+
+    // An explicit empty list clears the allowlist.
+    let cleared = router
+        .clone()
+        .oneshot(put(payload(json!([]), Value::Null)))
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::NO_CONTENT);
+    let settings = body_json(router.oneshot(get()).await.unwrap()).await;
+    assert_eq!(
+        settings["generic_providers"][0]["trusted_audiences"],
+        json!([])
+    );
+    let stored =
+        serde_json::to_value(&restarted.oauth2_settings_raw().unwrap().generic_providers[0])
+            .unwrap();
+    assert!(stored.get("trusted_audiences").is_none());
+    restarted.close().await;
+}
+
+#[test]
 fn generic_oidc_admin_rejects_dangling_role_mappings() {
     let current: OAuth2Settings = serde_json::from_value(json!({
         "generic_providers":[{"id":"company", "enabled":false}]
@@ -908,6 +1083,7 @@ fn generic_provider_response_preserves_configuration_and_masks_secret() {
             enabled: false,
             issuer: "https://id.example/tenant".into(),
             client_id: "pkgly".into(),
+            trusted_audiences: vec!["project-id".into(), "application-id".into()],
             client_secret: secret.into(),
             scopes: vec!["openid".into(), "groups".into()],
             redirect_path: Some("/api/user/oauth2/callback".into()),

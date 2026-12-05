@@ -42,7 +42,7 @@ async fn test_site(port: u16, root: &std::path::Path) -> Pkgly {
     .unwrap()
 }
 
-async fn user(site: &Pkgly, username: &str, email: &str) -> i32 {
+pub(super) async fn user(site: &Pkgly, username: &str, email: &str) -> i32 {
     NewUserRequest {
         name: username.into(),
         username: Username::new(username.into()).unwrap(),
@@ -75,8 +75,8 @@ async fn start_postgres(docker: &Cli) -> (Container<'_, GenericImage>, u16) {
     (container, port)
 }
 
-struct OAuthTestDb<'a> {
-    site: Pkgly,
+pub(super) struct OAuthTestDb<'a> {
+    pub(super) site: Pkgly,
     port: u16,
     _root: tempfile::TempDir,
     _container: Container<'a, GenericImage>,
@@ -84,7 +84,7 @@ struct OAuthTestDb<'a> {
 }
 
 impl<'a> OAuthTestDb<'a> {
-    async fn start(docker: &'a Cli) -> Self {
+    pub(super) async fn start(docker: &'a Cli) -> Self {
         let lock = crate::test_support::DB_TEST_LOCK.lock().await;
         let (container, port) = start_postgres(docker).await;
         let root = tempfile::tempdir().unwrap();
@@ -249,12 +249,36 @@ impl TestIssuer {
         rotate_key: bool,
         groups: &[&str],
     ) {
+        self.sign_token_with_audiences(
+            issuer,
+            nonce,
+            verified,
+            rotate_key,
+            groups,
+            json!("pkgly"),
+            None,
+        );
+    }
+
+    fn sign_token_with_audiences(
+        &self,
+        issuer: &str,
+        nonce: &str,
+        verified: Option<bool>,
+        rotate_key: bool,
+        groups: &[&str],
+        aud: serde_json::Value,
+        azp: Option<&str>,
+    ) {
         let now = Utc::now().timestamp();
         let mut claims = json!({
-            "iss":issuer, "aud":"pkgly", "sub":"opaque", "iat":now, "exp":now+300,
+            "iss":issuer, "aud":aud, "sub":"opaque", "iat":now, "exp":now+300,
             "nonce":nonce, "preferred_username":"second", "email":"first@example.com",
             "name":"Standard user", "groups":groups
         });
+        if let Some(azp) = azp {
+            claims["azp"] = json!(azp);
+        }
         if let Some(verified) = verified {
             claims["email_verified"] = json!(verified);
         }
@@ -273,7 +297,7 @@ impl TestIssuer {
     }
 }
 
-fn generic_settings(issuer: &str) -> OAuth2Settings {
+pub(super) fn generic_settings(issuer: &str) -> OAuth2Settings {
     let mut settings: OAuth2Settings=serde_json::from_value(json!({"enabled":true,"redirect_base_url":"https://pkgly.example","casbin":null,
         "generic_providers":[{"id":"company","display_name":"Company sign-in","issuer":issuer,"client_id":"pkgly","client_secret":"secret",
             "endpoints":{"authorization_url":format!("{issuer}/arbitrary/authorize"),
@@ -425,7 +449,7 @@ async fn check_callback(db: &OAuthTestDb<'_>, issuer: &TestIssuer, attempt: Call
     );
 }
 
-async fn start_login(site: &Pkgly, provider_id: &str) -> (String, OAuthStateExport) {
+pub(super) async fn start_login(site: &Pkgly, provider_id: &str) -> (String, OAuthStateExport) {
     let service = site.oauth2_service().unwrap();
     let auth = service
         .begin_authorization(provider_id.parse().unwrap(), None, Some("/browse".into()))
@@ -437,7 +461,15 @@ async fn start_login(site: &Pkgly, provider_id: &str) -> (String, OAuthStateExpo
     (auth.state, snapshot)
 }
 
-async fn finish_login(site: Pkgly, state: &str) -> (Response, AccessLogContext) {
+pub(super) async fn finish_login(site: Pkgly, state: &str) -> (Response, AccessLogContext) {
+    complete_login(site, "code", state).await
+}
+
+pub(super) async fn complete_login(
+    site: Pkgly,
+    code: &str,
+    state: &str,
+) -> (Response, AccessLogContext) {
     let access = AccessLogContext::default();
     let response = callback(
         State(site),
@@ -445,7 +477,7 @@ async fn finish_login(site: Pkgly, state: &str) -> (Response, AccessLogContext) 
         ConnectInfo("127.0.0.1:1234".parse().unwrap()),
         None,
         Query(OAuthCallbackQuery {
-            code: Some("code".into()),
+            code: Some(code.to_owned()),
             state: Some(state.to_owned()),
             error: None,
             error_description: None,
@@ -457,7 +489,11 @@ async fn finish_login(site: Pkgly, state: &str) -> (Response, AccessLogContext) 
     (response, access)
 }
 
-fn assert_login_result(response: Response, access: AccessLogContext, expected: Option<i32>) {
+pub(super) fn assert_login_result(
+    response: Response,
+    access: AccessLogContext,
+    expected: Option<i32>,
+) {
     if let Some(expected) = expected {
         assert_eq!(response.headers()[LOCATION], "/browse");
         assert!(response.headers().contains_key(SET_COOKIE));
@@ -493,6 +529,50 @@ fn assert_token_request((headers, form): TokenRequest, method: &str, verifier: &
         assert_eq!(form["client_id"], "pkgly");
         assert_eq!(form["client_secret"], "secret");
     }
+}
+
+#[tokio::test]
+async fn generic_oidc_callback_accepts_zitadel_audiences_only_when_trusted() {
+    let docker = Cli::default();
+    let db = OAuthTestDb::start(&docker).await;
+    let site = &db.site;
+    let first = user(site, "first", "first@example.com").await;
+    let issuer = TestIssuer::start().await;
+    site.update_oauth2_settings(Some(generic_settings(&issuer.url)))
+        .await
+        .unwrap();
+
+    let (state, snapshot) = start_login(site, "company").await;
+    issuer.sign_token_with_audiences(
+        &issuer.url,
+        snapshot.nonce.as_deref().unwrap(),
+        Some(true),
+        false,
+        &[],
+        json!(["pkgly", "project-id", "application-id"]),
+        Some("pkgly"),
+    );
+    let (denied, _) = finish_login(site.clone(), &state).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert!(!denied.headers().contains_key(SET_COOKIE));
+
+    let mut settings = generic_settings(&issuer.url);
+    settings.generic_providers[0].trusted_audiences =
+        vec!["project-id".into(), "application-id".into()];
+    site.update_oauth2_settings(Some(settings)).await.unwrap();
+    let (state, snapshot) = start_login(site, "company").await;
+    issuer.sign_token_with_audiences(
+        &issuer.url,
+        snapshot.nonce.as_deref().unwrap(),
+        Some(true),
+        false,
+        &[],
+        json!(["pkgly", "project-id", "application-id"]),
+        Some("pkgly"),
+    );
+    let (allowed, access) = finish_login(site.clone(), &state).await;
+    assert_eq!(allowed.status(), StatusCode::SEE_OTHER);
+    assert_login_result(allowed, access, Some(first));
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ Each card has a red **Remove provider** button with a delete icon at the bottom 
 Use the **Client authentication** dropdown to choose HTTP Basic or request-body credentials.
 The dropdown has a floating label and matches the adjacent text fields.
 Supply a stable provider ID, login label, issuer URL, client ID, and client secret.
+Enter **Trusted audiences** when the provider adds audiences beside the client ID, such as project or application IDs.
 Enter all three endpoint URLs, or select **Fetch endpoints from issuer** to fill them in.
 Review the URLs before you save.
 Register the Pkgly callback URI with your identity provider: `https://packages.example.com/api/user/oauth2/callback`.
@@ -35,6 +36,8 @@ enabled = true
 issuer = "https://identity.example.com/team"
 client_id = "pkgly"
 client_secret = "<supply securely>"
+# Extra audiences emitted beside the client ID in ID tokens, such as a Zitadel project ID.
+trusted_audiences = ["<extra-audience>"]
 scopes = ["openid", "profile", "email"]
 token_endpoint_auth_method = "client_secret_basic"
 id_token_signing_alg = "RS256"
@@ -90,8 +93,28 @@ These requests reject redirects.
 ## Login checks and account matching
 
 Generic callbacks validate the signature, exact issuer, client audience, expiry, subject, issue time, and saved nonce.
-Only the registered RS256 algorithm is accepted. The audience can be a string or an array containing only the client ID.
+Only the registered RS256 algorithm is accepted. The audience can be a string or an array containing the client ID.
 A present `azp` must equal the client ID. Clock tolerance is 30 seconds.
+
+Some providers, including Zitadel, add audiences such as a project ID or another application's client ID to the ID token.
+Pkgly accepts those tokens only when the provider's **Trusted audiences** list contains every extra audience.
+The list is optional and empty by default, so providers that emit only the client ID need no change.
+For a multi-audience token, Pkgly requires the client ID, at least one explicitly trusted extra audience,
+an exact match for every extra audience, and an `azp` claim equal to the client ID.
+The list is saved with the provider configuration and returned by `GET /api/security/oauth2`
+as `trusted_audiences`; send an explicit empty array to clear it.
+Each entry is stored exactly as entered, including spaces and commas, so an audience such as
+`https://sso.example.com/a,b` stays a single value.
+The admin form edits one entry per input; an empty input is not saved, and blank entries are rejected.
+When the list is empty it is omitted from the stored configuration, so existing login state stays valid.
+
+Zitadel deployments must list the project ID of the Pkgly application and any other audience IDs
+Zitadel emits for that client. Inspect an ID token for the deployment or use Zitadel's
+token introspection to find them. Start a new login after changing the list, because provider changes
+reject pending logins.
+Enable **User Info inside ID Token** on the Zitadel application so the ID token carries `email`,
+`email_verified`, and the profile claims Pkgly needs; without it Zitadel omits them and Pkgly
+denies the login as an unverified email.
 Login state is valid for five minutes. Pkgly deletes the row atomically before exchanging the authorization code.
 When Pkgly saves a new OAuth login attempt, it also deletes unused rows older than 15 minutes.
 Relevant provider or callback changes reject pending logins. Start a new login after changing configuration.

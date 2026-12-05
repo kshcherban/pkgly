@@ -164,14 +164,7 @@ fn validate_identity_claims(
     config: &OAuth2GenericConfig,
     nonce: &str,
 ) -> Result<(), String> {
-    let audience_matches = match claims.get("aud") {
-        Some(Value::String(aud)) => aud == &config.client_id,
-        Some(Value::Array(aud)) => {
-            aud.len() == 1 && aud[0].as_str() == Some(config.client_id.as_str())
-        }
-        _ => false,
-    };
-    if !audience_matches
+    if !audiences_trusted(claims, config)
         || claims.get("nonce").and_then(Value::as_str) != Some(nonce)
         || !claims
             .get("sub")
@@ -181,13 +174,49 @@ fn validate_identity_claims(
             .get("iat")
             .and_then(Value::as_i64)
             .is_some_and(|iat| iat <= chrono::Utc::now().timestamp() + 30)
-        || claims
-            .get("azp")
-            .is_some_and(|azp| azp.as_str() != Some(config.client_id.as_str()))
     {
         return Err("Invalid OIDC identity claims".into());
     }
     Ok(())
+}
+
+/// Accept the client ID alone, or extra audiences the administrator trusts.
+/// Multi-audience tokens must list the client ID and name it as the authorized party.
+fn audiences_trusted(claims: &Map<String, Value>, config: &OAuth2GenericConfig) -> bool {
+    let client_id = config.client_id.as_str();
+    let audiences: Vec<&str> = match claims.get("aud") {
+        Some(Value::String(audience)) => vec![audience.as_str()],
+        Some(Value::Array(items)) => {
+            match items.iter().map(Value::as_str).collect::<Option<Vec<_>>>() {
+                Some(audiences) => audiences,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    let azp = claims.get("azp");
+    match audiences.as_slice() {
+        [audience] => {
+            *audience == client_id && azp.is_none_or(|value| value.as_str() == Some(client_id))
+        }
+        audiences if !audiences.is_empty() => {
+            let extras: Vec<&str> = audiences
+                .iter()
+                .copied()
+                .filter(|audience| *audience != client_id)
+                .collect();
+            audiences.contains(&client_id)
+                && !extras.is_empty()
+                && extras.iter().all(|extra| {
+                    config
+                        .trusted_audiences
+                        .iter()
+                        .any(|trusted| trusted == extra)
+                })
+                && azp.and_then(Value::as_str) == Some(client_id)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

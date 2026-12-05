@@ -140,6 +140,26 @@ const stubs = {
   }),
 };
 
+function zitadelProvider(trusted_audiences: string[]) {
+  return {
+    id: "zitadel",
+    display_name: "Zitadel",
+    enabled: true,
+    issuer: "https://zitadel.example",
+    client_id: "pkgly",
+    client_secret_configured: true,
+    trusted_audiences,
+    scopes: ["openid"],
+    token_endpoint_auth_method: "client_secret_basic",
+    id_token_signing_alg: "RS256",
+    endpoints: {
+      authorization_url: "https://zitadel.example/oauth/v2/authorize",
+      token_url: "https://zitadel.example/oauth/v2/token",
+      jwks_url: "https://zitadel.example/oauth/v2/keys",
+    },
+  };
+}
+
 describe("AdminSystem.vue", () => {
   beforeEach(() => {
     httpGet.mockReset();
@@ -446,6 +466,130 @@ describe("AdminSystem.vue", () => {
     expect(httpPut).toHaveBeenLastCalledWith(
       "/api/security/oauth2",
       expect.objectContaining({ generic_providers: [], group_role_mappings: [] }),
+    );
+  });
+
+  it("preserves exact trusted audience strings when saving unrelated settings", async () => {
+    const originalGet = httpGet.getMockImplementation()!;
+    httpGet.mockImplementation(async (url: string) => {
+      const response = await originalGet(url);
+      if (url === "/api/security/oauth2") {
+        response.data.generic_providers = [zitadelProvider(["https://sso.example.com/a,b", "project-id"])];
+      }
+      return response;
+    });
+    httpPut.mockResolvedValue({});
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    await wrapper.get("#oauth-enabled").setValue(true);
+    const inputs = wrapper.findAll<HTMLInputElement>(
+      '[data-testid="generic-trusted-audience"] input',
+    );
+    expect(inputs.map((input) => input.element.value)).toEqual([
+      "https://sso.example.com/a,b",
+      "project-id",
+    ]);
+
+    await wrapper.get('[data-testid="generic-name"] input').setValue("Renamed");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        generic_providers: [
+          expect.objectContaining({
+            display_name: "Renamed",
+            trusted_audiences: ["https://sso.example.com/a,b", "project-id"],
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("edits trusted audiences as exact entries and clears them", async () => {
+    let savedTrusted: string[] = [];
+    const originalGet = httpGet.getMockImplementation()!;
+    httpGet.mockImplementation(async (url: string) => {
+      const response = await originalGet(url);
+      if (url === "/api/security/oauth2") {
+        response.data.generic_providers = [zitadelProvider([...savedTrusted])];
+      }
+      return response;
+    });
+    httpPut.mockImplementation(
+      async (
+        _url: string,
+        payload: { generic_providers: { trusted_audiences: string[] }[] },
+      ) => {
+        savedTrusted = payload.generic_providers[0].trusted_audiences;
+        return {};
+      },
+    );
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    await wrapper.get("#oauth-enabled").setValue(true);
+    expect(
+      wrapper.findAll('[data-testid="generic-trusted-audience"] input'),
+    ).toHaveLength(0);
+
+    // A blank editor row is not an audience and is not submitted.
+    await wrapper.get('[data-testid="add-generic-trusted-audience"]').trigger("click");
+    await wrapper.get('[data-testid="add-generic-trusted-audience"]').trigger("click");
+    let inputs = wrapper.findAll<HTMLInputElement>(
+      '[data-testid="generic-trusted-audience"] input',
+    );
+    expect(inputs).toHaveLength(2);
+    await inputs[0].setValue("https://sso.example.com/a,b");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        generic_providers: [
+          expect.objectContaining({
+            trusted_audiences: ["https://sso.example.com/a,b"],
+          }),
+        ],
+      }),
+    );
+
+    // Spaces inside an ID belong to the ID; commas never split an entry.
+    await wrapper.get('[data-testid="add-generic-trusted-audience"]').trigger("click");
+    inputs = wrapper.findAll<HTMLInputElement>('[data-testid="generic-trusted-audience"] input');
+    await inputs[1].setValue(" spaced id ");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        generic_providers: [
+          expect.objectContaining({
+            trusted_audiences: ["https://sso.example.com/a,b", " spaced id "],
+          }),
+        ],
+      }),
+    );
+
+    await wrapper.get('[data-testid="remove-generic-trusted-audience-0"]').trigger("click");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        generic_providers: [expect.objectContaining({ trusted_audiences: [" spaced id "] })],
+      }),
+    );
+
+    await wrapper.get('[data-testid="remove-generic-trusted-audience-0"]').trigger("click");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        generic_providers: [expect.objectContaining({ trusted_audiences: [] })],
+      }),
     );
   });
 
