@@ -210,6 +210,7 @@ export interface OAuth2GenericProvider extends OAuth2ProviderSummary {
   display_name: string;
   enabled: boolean;
   issuer: string;
+  trusted_audiences: string[];
   endpoints?: OAuth2GenericEndpoints | null;
   token_endpoint_auth_method: "client_secret_basic" | "client_secret_post";
   id_token_signing_alg: "RS256";

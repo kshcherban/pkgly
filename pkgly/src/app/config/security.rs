@@ -384,6 +384,9 @@ pub struct OAuth2GenericConfig {
     pub issuer: String,
     /// Registered client identifier.
     pub client_id: String,
+    /// Additional audiences trusted in multi-audience ID tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_audiences: Vec<String>,
     /// Client secret, excluded from admin responses.
     pub client_secret: String,
     /// Requested scopes, including openid.
@@ -406,6 +409,7 @@ impl Default for OAuth2GenericConfig {
             enabled: true,
             issuer: String::new(),
             client_id: String::new(),
+            trusted_audiences: Vec::new(),
             client_secret: String::new(),
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
             redirect_path: None,
@@ -476,6 +480,13 @@ impl OAuth2GenericConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !valid_custom_provider_id(&self.id) {
             return Err("Invalid or reserved custom provider ID".into());
+        }
+        if self
+            .trusted_audiences
+            .iter()
+            .any(|audience| audience.trim().is_empty())
+        {
+            return Err("Trusted audiences cannot be blank".into());
         }
         if !self.enabled {
             return Ok(());

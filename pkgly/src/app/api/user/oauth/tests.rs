@@ -244,6 +244,7 @@ fn generic_oidc_principal_uses_standard_claims_and_never_assumes_verified_email(
 }
 
 mod database;
+mod zitadel;
 
 #[test]
 fn generic_oidc_persisted_state_expiry_and_legacy_rows() {

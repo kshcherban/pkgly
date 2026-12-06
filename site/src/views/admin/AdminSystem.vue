@@ -67,6 +67,7 @@ interface EditableGenericProvider extends EditableOAuthProvider {
   id: string;
   display_name: string;
   issuer: string;
+  trusted_audiences: string[];
   authorization_url: string;
   token_url: string;
   jwks_url: string;
@@ -116,6 +117,7 @@ interface OAuth2UpdatePayload {
     display_name: string;
     enabled: boolean;
     issuer: string;
+    trusted_audiences: string[];
     token_endpoint_auth_method: string;
     id_token_signing_alg: string;
     endpoints: OAuth2GenericEndpoints | null;
@@ -633,6 +635,7 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     tenant_id: provider.tenant_id ?? undefined,
     secretConfigured: provider.client_secret_configured,
     scopes: provider.scopes.join(" "),
+    trusted_audiences: [...(provider.trusted_audiences ?? [])],
     redirect_path: provider.redirect_path ?? "",
     authorization_url: provider.endpoints?.authorization_url ?? "",
     token_url: provider.endpoints?.token_url ?? "",
@@ -726,6 +729,10 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
       enabled: provider.enabled,
       issuer: provider.issuer.trim(),
       client_id: provider.client_id.trim(),
+      // Audience IDs are exact strings; blank rows are empty editor slots, not IDs.
+      trusted_audiences: provider.trusted_audiences.filter(
+        (audience) => audience.length > 0,
+      ),
       client_secret: provider.client_secret || null,
       scopes: sanitizeScopes(provider.scopes),
       redirect_path: sanitizeOptional(provider.redirect_path),
@@ -751,6 +758,14 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
   };
 }
 
+function addTrustedAudience(provider: EditableGenericProvider) {
+  provider.trusted_audiences.push("");
+}
+
+function removeTrustedAudience(provider: EditableGenericProvider, index: number) {
+  provider.trusted_audiences.splice(index, 1);
+}
+
 function defaultGenericProvider(): EditableGenericProvider {
   return {
     ...defaultProvider(),
@@ -759,6 +774,7 @@ function defaultGenericProvider(): EditableGenericProvider {
     id: "",
     display_name: "",
     issuer: "",
+    trusted_audiences: [],
     authorization_url: "",
     token_url: "",
     jwks_url: "",
@@ -1320,6 +1336,39 @@ function removeOidcProvider(id: string) {
                 v-model="provider.scopes"
                 >Scopes</TextInput
               >
+              <div class="trustedAudiences">
+                <span class="trustedAudiences__label">Trusted audiences</span>
+                <div
+                  v-for="(_, index) in provider.trusted_audiences"
+                  :key="index"
+                  class="trustedAudienceRow">
+                  <TextInput
+                    :id="`generic-trusted-audience-${provider.rowId}-${index}`"
+                    data-testid="generic-trusted-audience"
+                    v-model="provider.trusted_audiences[index]"
+                    autocomplete="off"
+                    placeholder="Audience ID"
+                    >Audience {{ index + 1 }}</TextInput
+                  >
+                  <v-btn
+                    variant="text"
+                    color="error"
+                    prepend-icon="mdi-delete"
+                    :data-testid="`remove-generic-trusted-audience-${index}`"
+                    @click="removeTrustedAudience(provider, index)">
+                    Remove
+                  </v-btn>
+                </div>
+                <v-btn
+                  data-testid="add-generic-trusted-audience"
+                  type="button"
+                  variant="outlined"
+                  color="primary"
+                  prepend-icon="mdi-plus"
+                  @click="addTrustedAudience(provider)">
+                  Add audience
+                </v-btn>
+              </div>
               <TextInput
                 :id="`generic-callback-${provider.rowId}`"
                 v-model="provider.redirect_path"
@@ -1338,6 +1387,11 @@ function removeOidcProvider(id: string) {
                 variant="outlined"
                 density="comfortable" />
             </div>
+            <p class="hint">
+              Multi-audience tokens require the client ID plus every trusted extra audience.
+              Zitadel deployments must list the project ID and any other audience IDs Zitadel
+              emits for this client. Entries are saved exactly as entered.
+            </p>
             <div>
               <v-btn
                 data-testid="discover-generic-endpoints"
@@ -1519,6 +1573,24 @@ function removeOidcProvider(id: string) {
   display: flex;
   justify-content: flex-end;
   margin-top: 0.5rem;
+}
+
+.trustedAudiences {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.trustedAudiences__label {
+  font-weight: 600;
+}
+
+.trustedAudienceRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  align-items: center;
 }
 
 .providerSection__toggle {

@@ -116,6 +116,32 @@ fn enabled_generic_oidc_provider_requires_saved_endpoints() {
 }
 
 #[test]
+fn generic_oidc_rejects_blank_trusted_audiences() {
+    let mut provider: super::OAuth2GenericConfig = serde_json::from_value(serde_json::json!({
+        "id": "company", "display_name": "Company", "issuer": "https://id.example",
+        "client_id": "pkgly", "client_secret": "secret",
+        "endpoints": {
+            "authorization_url": "https://id.example/authorize",
+            "token_url": "https://id.example/token",
+            "jwks_url": "https://id.example/keys"
+        }
+    }))
+    .unwrap();
+    for audiences in [vec![""], vec!["  "], vec!["project-id", ""]] {
+        provider.trusted_audiences = audiences.into_iter().map(String::from).collect();
+        assert_eq!(
+            provider.validate().unwrap_err(),
+            "Trusted audiences cannot be blank"
+        );
+    }
+
+    // Values are kept exactly as configured, without trimming.
+    provider.trusted_audiences = vec![" project-id ".into(), "https://sso.example.com/a,b".into()];
+    assert!(provider.validate().is_ok());
+    assert_eq!(provider.trusted_audiences[0], " project-id ");
+}
+
+#[test]
 fn generic_oidc_configuration_uses_generic_providers() {
     let source = r#"
 [security.oauth2]
@@ -127,6 +153,7 @@ display_name = "Company"
 issuer = "https://id.example"
 client_id = "pkgly"
 client_secret = "fixture"
+trusted_audiences = ["project-id", "https://sso.example.com/a,b"]
 
 [security.oauth2.generic_providers.endpoints]
 authorization_url = "https://id.example/authorize"
@@ -134,14 +161,31 @@ token_url = "https://id.example/token"
 jwks_url = "https://id.example/keys"
 "#;
     let document: toml::Value = toml::from_str(source).unwrap();
-    let settings: super::OAuth2Settings =
+    let mut settings: super::OAuth2Settings =
         document["security"]["oauth2"].clone().try_into().unwrap();
     settings.validate_providers().unwrap();
     assert_eq!(settings.generic_providers[0].id, "company");
+    assert_eq!(
+        settings.generic_providers[0].trusted_audiences,
+        vec!["project-id", "https://sso.example.com/a,b"]
+    );
     let serialized = serde_json::to_value(&settings).unwrap();
     assert!(serialized.get("providers").is_none());
     assert_eq!(serialized["generic_providers"][0]["id"], "company");
+    assert_eq!(
+        serialized["generic_providers"][0]["trusted_audiences"],
+        serde_json::json!(["project-id", "https://sso.example.com/a,b"])
+    );
     let encoded = toml::to_string(&settings).unwrap();
     assert!(encoded.contains("[[generic_providers]]"));
     assert!(encoded.contains("[generic_providers.endpoints]"));
+
+    // Empty allowlists stay out of stored config to keep login fingerprints stable.
+    settings.generic_providers[0].trusted_audiences.clear();
+    let serialized = serde_json::to_value(&settings).unwrap();
+    assert!(
+        serialized["generic_providers"][0]
+            .get("trusted_audiences")
+            .is_none()
+    );
 }
