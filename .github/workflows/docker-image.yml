@@ -78,6 +78,7 @@ jobs:
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
       - name: Extract Linux release binaries
+        if: inputs.commit_sha != ''
         run: |
           set -euo pipefail
           image="${IMAGE_NAME,,}:latest-${COMMIT_SHA}-${{ matrix.arch }}"
@@ -93,6 +94,7 @@ jobs:
           "./$cli" --help > /dev/null
 
       - name: Upload binary artifact
+        if: inputs.commit_sha != ''
         uses: actions/upload-artifact@v7
         with:
           path: pkgly-linux-${{ matrix.arch }}-${{ env.COMMIT_SHA }}
@@ -101,6 +103,7 @@ jobs:
           retention-days: 14
 
       - name: Upload Linux CLI artifact
+        if: inputs.commit_sha != ''
         uses: actions/upload-artifact@v7
         with:
           path: pkglyctl-linux-${{ matrix.arch }}-${{ env.COMMIT_SHA }}
@@ -110,6 +113,7 @@ jobs:
 
   pkglyctl:
     name: Build pkglyctl macos-arm64
+    if: inputs.commit_sha != ''
     runs-on: macos-15
 
     steps:
@@ -146,9 +150,7 @@ jobs:
   manifest:
     name: Publish multi-platform manifest
     runs-on: ubuntu-24.04
-    needs:
-      - build
-      - pkglyctl
+    needs: build
 
     steps:
       - name: Set up Docker Buildx

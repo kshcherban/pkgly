@@ -29,9 +29,9 @@ Builds, build caches, binary extraction, and release tags use that same name.
 PR integration builds can still read the shared upstream cache.
 
 Main builds both architectures with the final commit ID embedded in Pkgly.
-Each native Linux build extracts both `pkgly` and `pkglyctl` from its image,
-strips the CLI, runs its help command, and uploads the SHA-named release
-artifacts. The macOS CLI has its own native build.
+For releases, each native Linux build extracts both `pkgly` and `pkglyctl` from
+the tagged commit's image, strips the CLI, runs its help command, and uploads
+the SHA-named binaries. Only releases run the native macOS CLI build.
 
 ## Test-runner image
 
