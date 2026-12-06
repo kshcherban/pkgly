@@ -1,40 +1,253 @@
-name: Publish release
+# ABOUTME: Releases Pkgly by preparing a version bump, building artifacts, and publishing them.
+# ABOUTME: Also publishes existing tags pushed outside the manual release workflow.
+name: Release
 
 on:
   push:
     tags:
       - v*
-  workflow_run:
-    workflows:
-      - Publish Docker image
-    types:
-      - completed
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version component to bump when no explicit version is provided
+        type: choice
+        required: true
+        default: minor
+        options:
+          - major
+          - minor
+          - patch
+      version:
+        description: Explicit semantic version (with or without a leading v)
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: release-${{ github.event.workflow_run.head_sha || github.ref }}
+  group: release
   cancel-in-progress: false
+  queue: max
 
 permissions:
-  actions: read
-  contents: write
-  packages: write
+  contents: read
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
-  release:
-    name: Publish GitHub release
+  prepare:
+    name: Prepare release
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push' || github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.version }}
+      commit_sha: ${{ steps.release-commit.outputs.commit_sha }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Check release branch
+        env:
+          CURRENT_BRANCH: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ]; then
+            echo "Run this workflow from $DEFAULT_BRANCH, not $CURRENT_BRANCH." >&2
+            exit 1
+          fi
+
+      - name: Configure git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --force origin
+
+      - name: Resolve version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release-version.py resolve \
+            --bump "$BUMP" \
+            --version "$EXPLICIT_VERSION" \
+            --output "$GITHUB_OUTPUT"
+
+      - name: Check release and tag state
+        id: tag-state
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! releases="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[].tag_name')"; then
+            echo "Could not verify whether release $VERSION exists; nothing was committed." >&2
+            exit 1
+          fi
+          if grep -Fxq "$VERSION" <<<"$releases"; then
+            echo "Release $VERSION already exists; nothing was committed." >&2
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/$VERSION" >/dev/null; then
+            commit_sha="$(python3 scripts/ci/release-version.py verify-tag --version "$VERSION")"
+            git fetch origin "$DEFAULT_BRANCH"
+            if ! git merge-base --is-ancestor "$commit_sha" "origin/${DEFAULT_BRANCH}"; then
+              echo "Tag $VERSION points to a commit outside origin/${DEFAULT_BRANCH}." >&2
+              exit 1
+            fi
+            echo "Tag $VERSION already exists; resuming publishing for ${commit_sha}."
+            echo "resume=true" >> "$GITHUB_OUTPUT"
+            echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "resume=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update version occurrences
+        if: steps.tag-state.outputs.resume != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release-version.py update --version "$VERSION"
+          git diff --check
+
+      - name: Commit and push version bump
+        if: steps.tag-state.outputs.resume != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git add \
+            Cargo.toml \
+            Cargo.lock \
+            charts/pkgly/Chart.yaml \
+            charts/pkgly/values.yaml \
+            docs/package.json \
+            docs/package-lock.json \
+            site/package.json \
+            site/package-lock.json
+          if git diff --cached --quiet; then
+            echo "Version files did not change for $VERSION." >&2
+            exit 1
+          fi
+          git commit -m "Bump version to $VERSION"
+          git tag "$VERSION"
+          git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/$VERSION"
+
+      - name: Determine release commit
+        id: release-commit
+        env:
+          RESUME: ${{ steps.tag-state.outputs.resume }}
+          RESUME_SHA: ${{ steps.tag-state.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$RESUME" = "true" ]; then
+            commit_sha="$RESUME_SHA"
+          else
+            commit_sha="$(git rev-parse HEAD)"
+          fi
+          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: Validate release tag
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit_sha: ${{ steps.tag.outputs.commit_sha }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          commit_sha="$(git rev-list -n 1 "$TAG")"
+          if [ "$commit_sha" != "$(git rev-parse HEAD)" ]; then
+            echo "Tag $TAG does not point to the checked-out commit." >&2
+            exit 1
+          fi
+          git fetch origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$commit_sha" "origin/${DEFAULT_BRANCH}"; then
+            echo "Commit $commit_sha is not reachable from origin/${DEFAULT_BRANCH}." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build release artifacts
+    needs:
+      - prepare
+      - validate
+    if: always() && !cancelled() && (needs.prepare.result == 'success' || needs.validate.result == 'success')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      commit_sha: ${{ needs.prepare.outputs.commit_sha || needs.validate.outputs.commit_sha }}
+
+  publish:
+    name: Publish release
+    needs:
+      - prepare
+      - validate
+      - build
+    if: always() && !cancelled() && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag || needs.validate.outputs.tag }}
+      COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha || needs.validate.outputs.commit_sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate release target
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git fetch origin "$DEFAULT_BRANCH"
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG does not exist." >&2
+            exit 1
+          fi
+          if [ "$(git rev-list -n 1 "$TAG")" != "$COMMIT_SHA" ]; then
+            echo "Tag $TAG does not point to $COMMIT_SHA." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT_SHA" "origin/${DEFAULT_BRANCH}"; then
+            echo "Commit $COMMIT_SHA is not reachable from origin/${DEFAULT_BRANCH}." >&2
+            exit 1
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
@@ -46,105 +259,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve release context
-        id: release-context
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
-          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          git fetch --tags origin
-          git fetch origin main
-
-          if [ "$EVENT_NAME" = "workflow_run" ]; then
-            commit_sha="$WORKFLOW_RUN_HEAD_SHA"
-            build_run_id="$WORKFLOW_RUN_ID"
-            release_tags="$(git tag --points-at "$commit_sha" --list 'v*' | sort -V | tr '\n' ' ')"
-            if [ -z "$release_tags" ]; then
-              echo "No v* tags point at ${commit_sha}; nothing to release"
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          else
-            commit_sha="$(git rev-list -n 1 "$GITHUB_REF_NAME")"
-            release_tags="$GITHUB_REF_NAME"
-            runs="$(gh run list \
-              --workflow docker-image.yml \
-              --branch main \
-              --commit "$commit_sha" \
-              --event push \
-              --status success \
-              --json databaseId,headSha,conclusion,event,status,createdAt \
-              --limit 20)"
-            build_run_id="$(echo "$runs" | jq -r --arg sha "$commit_sha" '[.[] | select(.headSha == $sha and .conclusion == "success" and .event == "push" and .status == "completed")] | sort_by(.createdAt) | reverse | .[0].databaseId // empty')"
-            if [ -z "$build_run_id" ]; then
-              echo "No completed successful docker-image.yml run found for ${commit_sha}; workflow_run will publish after the build finishes"
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-
-          if ! git merge-base --is-ancestor "$commit_sha" origin/main; then
-            echo "Commit ${commit_sha} is not reachable from origin/main" >&2
-            exit 1
-          fi
-
-          echo "should_release=true" >> "$GITHUB_OUTPUT"
-          echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
-          echo "build_run_id=$build_run_id" >> "$GITHUB_OUTPUT"
-          echo "release_tags=$release_tags" >> "$GITHUB_OUTPUT"
-
       - name: Download pkgly linux amd64
-        if: steps.release-context.outputs.should_release == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: pkgly-linux-amd64-${{ steps.release-context.outputs.commit_sha }}
+          name: pkgly-linux-amd64-${{ env.COMMIT_SHA }}
           path: artifacts
-          run-id: ${{ steps.release-context.outputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download pkgly linux arm64
-        if: steps.release-context.outputs.should_release == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: pkgly-linux-arm64-${{ steps.release-context.outputs.commit_sha }}
+          name: pkgly-linux-arm64-${{ env.COMMIT_SHA }}
           path: artifacts
-          run-id: ${{ steps.release-context.outputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download pkglyctl linux amd64
-        if: steps.release-context.outputs.should_release == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: pkglyctl-linux-amd64-${{ steps.release-context.outputs.commit_sha }}
+          name: pkglyctl-linux-amd64-${{ env.COMMIT_SHA }}
           path: artifacts
-          run-id: ${{ steps.release-context.outputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download pkglyctl linux arm64
-        if: steps.release-context.outputs.should_release == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: pkglyctl-linux-arm64-${{ steps.release-context.outputs.commit_sha }}
+          name: pkglyctl-linux-arm64-${{ env.COMMIT_SHA }}
           path: artifacts
-          run-id: ${{ steps.release-context.outputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download pkglyctl macos arm64
-        if: steps.release-context.outputs.should_release == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: pkglyctl-macos-arm64-${{ steps.release-context.outputs.commit_sha }}
+          name: pkglyctl-macos-arm64-${{ env.COMMIT_SHA }}
           path: artifacts
-          run-id: ${{ steps.release-context.outputs.build_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Prepare release assets
-        if: steps.release-context.outputs.should_release == 'true'
-        env:
-          COMMIT_SHA: ${{ steps.release-context.outputs.commit_sha }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -168,25 +313,18 @@ jobs:
             > checksums.txt
 
       - name: Promote Docker image tag
-        if: steps.release-context.outputs.should_release == 'true'
-        env:
-          COMMIT_SHA: ${{ steps.release-context.outputs.commit_sha }}
-          RELEASE_TAGS: ${{ steps.release-context.outputs.release_tags }}
         run: |
           set -euo pipefail
           image="${IMAGE_NAME,,}"
           docker buildx imagetools inspect "${image}:${COMMIT_SHA}" >/dev/null
-          for release_tag in $RELEASE_TAGS; do
-            docker buildx imagetools create \
-              --tag "${image}:${release_tag}" \
-              "${image}:${COMMIT_SHA}"
-          done
+          docker_tag="${TAG//+/_}"
+          docker buildx imagetools create \
+            --tag "${image}:${docker_tag}" \
+            "${image}:${COMMIT_SHA}"
 
       - name: Publish GitHub release
-        if: steps.release-context.outputs.should_release == 'true'
         env:
-          COMMIT_SHA: ${{ steps.release-context.outputs.commit_sha }}
-          RELEASE_TAGS: ${{ steps.release-context.outputs.release_tags }}
+          EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -198,18 +336,59 @@ jobs:
             release-assets/pkglyctl-macos-arm64
             release-assets/checksums.txt
           )
-          for release_tag in $RELEASE_TAGS; do
-            if gh release view "$release_tag" >/dev/null 2>&1; then
-              gh release upload "$release_tag" "${files[@]}" --clobber
-              continue
+          latest_stable="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | sort -V | tail -n1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "Release $TAG appeared after preflight; refusing to overwrite it." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            release_flags=(--generate-notes)
+            if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+              release_flags+=(--prerelease --latest=false)
+            elif [ -z "$latest_stable" ] \
+              || [ "$TAG" = "$(printf '%s\n%s\n' "$latest_stable" "$TAG" | sort -V | tail -n1)" ]; then
+              release_flags+=(--latest)
+            else
+              release_flags+=(--latest=false)
             fi
 
-            if ! gh release create "$release_tag" "${files[@]}" \
+            if ! gh release create "$TAG" "${files[@]}" \
               --target "$COMMIT_SHA" \
               --verify-tag \
-              --generate-notes
+              "${release_flags[@]}"
             then
-              gh release view "$release_tag" >/dev/null
-              gh release upload "$release_tag" "${files[@]}" --clobber
+              if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                echo "Release $TAG could not be created; refusing to overwrite it." >&2
+                exit 1
+              fi
+              gh release view "$TAG" >/dev/null
+              gh release upload "$TAG" "${files[@]}" --clobber
             fi
-          done
+          fi
+
+      - name: Verify published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          is_prerelease=false
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            is_prerelease=true
+          fi
+
+          release_json="$(gh release view "$TAG" --json tagName,isPrerelease,assets)"
+          if ! jq -e \
+            --arg version "$TAG" \
+            --argjson prerelease "$is_prerelease" \
+            '.tagName == $version and .isPrerelease == $prerelease and any(.assets[]; .name == "checksums.txt")' \
+            <<<"$release_json" >/dev/null; then
+            echo "Release $TAG is missing expected assets or prerelease metadata." >&2
+            exit 1
+          fi
+
+          echo "Published $TAG with release assets."

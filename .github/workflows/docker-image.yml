@@ -6,10 +6,16 @@ on:
   push:
     branches:
       - main
+  workflow_call:
+    inputs:
+      commit_sha:
+        description: Commit SHA to build
+        required: true
+        type: string
 
 concurrency:
-  group: docker-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.commit_sha && 'docker-image-release' || 'docker-image-main' }}
+  cancel-in-progress: ${{ !inputs.commit_sha }}
 
 permissions:
   contents: read
@@ -17,6 +23,7 @@ permissions:
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
+  COMMIT_SHA: ${{ inputs.commit_sha || github.sha }}
 
 jobs:
   build:
@@ -36,6 +43,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.COMMIT_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4
@@ -58,22 +67,22 @@ jobs:
           platforms: ${{ matrix.platform }}
           pull: true
           push: true
-          tags: ${{ env.IMAGE_NAME }}:latest-${{ github.sha }}-${{ matrix.arch }}
+          tags: ${{ env.IMAGE_NAME }}:latest-${{ env.COMMIT_SHA }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ env.COMMIT_SHA }}
           build-args: |
             CARGO_INCREMENTAL=0
-            PKGLY_COMMIT_ID=${{ github.sha }}
+            PKGLY_COMMIT_ID=${{ env.COMMIT_SHA }}
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
 
       - name: Extract Linux release binaries
         run: |
           set -euo pipefail
-          image="${IMAGE_NAME,,}:latest-${GITHUB_SHA}-${{ matrix.arch }}"
-          binary="pkgly-linux-${{ matrix.arch }}-${GITHUB_SHA}"
-          cli="pkglyctl-linux-${{ matrix.arch }}-${GITHUB_SHA}"
+          image="${IMAGE_NAME,,}:latest-${COMMIT_SHA}-${{ matrix.arch }}"
+          binary="pkgly-linux-${{ matrix.arch }}-${COMMIT_SHA}"
+          cli="pkglyctl-linux-${{ matrix.arch }}-${COMMIT_SHA}"
           docker pull "$image"
           container_id="$(docker create "$image")"
           docker cp "$container_id:/app/pkgly" "$binary"
@@ -86,7 +95,7 @@ jobs:
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
-          path: pkgly-linux-${{ matrix.arch }}-${{ github.sha }}
+          path: pkgly-linux-${{ matrix.arch }}-${{ env.COMMIT_SHA }}
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -94,7 +103,7 @@ jobs:
       - name: Upload Linux CLI artifact
         uses: actions/upload-artifact@v7
         with:
-          path: pkglyctl-linux-${{ matrix.arch }}-${{ github.sha }}
+          path: pkglyctl-linux-${{ matrix.arch }}-${{ env.COMMIT_SHA }}
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -106,6 +115,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ env.COMMIT_SHA }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch
@@ -121,13 +132,13 @@ jobs:
         run: |
           set -euo pipefail
           strip target/release/pkglyctl
-          cp target/release/pkglyctl "pkglyctl-macos-arm64-${GITHUB_SHA}"
-          chmod 755 "pkglyctl-macos-arm64-${GITHUB_SHA}"
+          cp target/release/pkglyctl "pkglyctl-macos-arm64-${COMMIT_SHA}"
+          chmod 755 "pkglyctl-macos-arm64-${COMMIT_SHA}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
-          path: pkglyctl-macos-arm64-${{ github.sha }}
+          path: pkglyctl-macos-arm64-${{ env.COMMIT_SHA }}
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -152,9 +163,12 @@ jobs:
 
       - name: Create and push manifest
         run: |
+          set -euo pipefail
           image="${IMAGE_NAME,,}"
-          docker buildx imagetools create \
-            --tag "${image}:${GITHUB_SHA}" \
-            --tag "${image}:latest" \
-            "${image}:latest-${GITHUB_SHA}-amd64" \
-            "${image}:latest-${GITHUB_SHA}-arm64"
+          tags=(--tag "${image}:${COMMIT_SHA}")
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            tags+=(--tag "${image}:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "${image}:latest-${COMMIT_SHA}-amd64" \
+            "${image}:latest-${COMMIT_SHA}-arm64"
