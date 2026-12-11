@@ -41,6 +41,7 @@
         @click="addRoute">
         Add Route
       </v-btn>
+      <ReleaseAgeSettings v-if="value.type === 'Proxy'" v-model="value.config" />
       <ProxyCacheNotice class="mt-2" />
     </div>
 
@@ -138,6 +139,7 @@ import TextInput from "@/components/form/text/TextInput.vue";
 import SubmitButton from "@/components/form/SubmitButton.vue";
 import http from "@/http";
 import ProxyCacheNotice from "@/components/nr/repository/ProxyCacheNotice.vue";
+import ReleaseAgeSettings from "@/components/nr/repository/ReleaseAgeSettings.vue";
 import { defaultProxy, defaultVirtual, type NPMConfigType } from "./npm";
 import { useRepositoryStore } from "@/stores/repositories";
 import type { RepositoryWithStorageName } from "@/types/repository";

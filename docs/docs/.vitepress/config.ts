@@ -122,6 +122,7 @@ function administrationBar() {
         { text: "Architecture", link: "/knowledge/Architecture" },
         { text: "Frontend Design System", link: "/knowledge/frontend-design-system" },
         { text: "Search", link: "/knowledge/search" },
+        { text: "Minimum Release Age", link: "/knowledge/minimum-release-age" },
       ],
     },
   ];

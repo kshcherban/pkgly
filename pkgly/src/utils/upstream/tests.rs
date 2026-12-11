@@ -76,3 +76,174 @@ async fn send_blocks_initial_non_global_literal_before_connecting() {
     );
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
+
+/// Request details recorded by [`spawn_recorder`].
+#[derive(Default)]
+struct Recorded {
+    hits: AtomicUsize,
+    authorization: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+/// Serves `200 payload` on a loopback port and records each request.
+async fn spawn_recorder(bind: &str) -> (std::net::SocketAddr, Arc<Recorded>) {
+    let recorded = Arc::new(Recorded::default());
+    let state = Arc::clone(&recorded);
+    let app = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let state = Arc::clone(&state);
+        async move {
+            state.hits.fetch_add(1, Ordering::SeqCst);
+            let authorization = headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            if let Ok(mut seen) = state.authorization.lock() {
+                seen.push(authorization);
+            }
+            "payload"
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(bind).await.expect("bind");
+    let address = listener.local_addr().expect("listener address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (address, recorded)
+}
+
+/// Serves `302 Location: <target>` for every request on a loopback port.
+async fn spawn_redirector(target: impl Fn(std::net::SocketAddr) -> String) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("listener address");
+    let location = target(address);
+    let app = axum::Router::new().fallback(move || {
+        let location = location.clone();
+        async move {
+            (
+                http::StatusCode::FOUND,
+                [(http::header::LOCATION, location)],
+            )
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    address
+}
+
+fn install_default_policy() {
+    crate::utils::egress::install(&crate::app::config::EgressSettings::default())
+        .expect("default egress policy");
+}
+
+#[tokio::test]
+async fn redirect_to_an_allowed_host_is_followed_without_forwarding_authorization() {
+    install_default_policy();
+    let (objects, recorded) = spawn_recorder("127.0.0.1:0").await;
+    let registry = spawn_redirector(|_| {
+        format!("http://{objects}/bucket/vite-8.4.1.tgz?X-Amz-Signature=presigned")
+    })
+    .await;
+
+    let client = super::client_builder().build().expect("egress HTTP client");
+    let response = super::send(
+        &client,
+        client
+            .get(format!("http://{registry}/vite/-/vite-8.4.1.tgz"))
+            .header(http::header::AUTHORIZATION, "Bearer upstream-secret"),
+    )
+    .await
+    .expect("redirect followed");
+
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(response.text().await.expect("body"), "payload");
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *recorded.authorization.lock().expect("recorded headers"),
+        vec![None],
+        "Authorization must not follow a redirect to another host or port"
+    );
+}
+
+#[tokio::test]
+async fn redirect_to_a_blocked_destination_fails_without_contacting_it() {
+    install_default_policy();
+    let (blocked, recorded) = spawn_recorder("0.0.0.0:0").await;
+    let registry = spawn_redirector(|_| {
+        format!(
+            "http://0.0.0.0:{}/bucket/vite.tgz?X-Amz-Signature=presigned-secret",
+            blocked.port()
+        )
+    })
+    .await;
+
+    let client = super::client_builder().build().expect("egress HTTP client");
+    let error = super::send(&client, client.get(format!("http://{registry}/vite.tgz")))
+        .await
+        .expect_err("redirect to a non-global literal must be blocked");
+
+    assert!(
+        crate::utils::egress::is_egress_blocked(&error),
+        "unexpected error chain: {error:?}"
+    );
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 0);
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        !rendered.contains("presigned-secret"),
+        "redirect target query leaked into the error: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn redirect_to_an_unsupported_scheme_is_blocked() {
+    install_default_policy();
+    let registry = spawn_redirector(|_| "ftp://files.example.test/vite.tgz".to_owned()).await;
+
+    let client = super::client_builder().build().expect("egress HTTP client");
+    let result = super::send(&client, client.get(format!("http://{registry}/vite.tgz"))).await;
+
+    // reqwest refuses non-HTTP redirect targets itself or hands them to the
+    // policy, which rejects the scheme. Either way no response is followed.
+    match result {
+        Err(_) => {}
+        Ok(response) => assert_eq!(response.status(), http::StatusCode::FOUND),
+    }
+}
+
+#[tokio::test]
+async fn redirect_loops_stop_after_the_hop_limit() {
+    install_default_policy();
+    let registry = spawn_redirector(|own| format!("http://{own}/again")).await;
+
+    let client = super::client_builder().build().expect("egress HTTP client");
+    let response = super::send(&client, client.get(format!("http://{registry}/start")))
+        .await
+        .expect("the last redirect response is returned");
+
+    assert_eq!(response.status(), http::StatusCode::FOUND);
+}
+
+#[tokio::test]
+async fn request_errors_do_not_expose_the_failing_url() {
+    install_default_policy();
+    // Nothing listens on this port: the connection is refused.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("listener address");
+    drop(listener);
+
+    let client = super::client_builder().build().expect("egress HTTP client");
+    let error = super::send(
+        &client,
+        client.get(format!(
+            "http://{address}/object?X-Amz-Signature=presigned-secret"
+        )),
+    )
+    .await
+    .expect_err("connection refused");
+
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains("presigned-secret"), "{rendered}");
+}

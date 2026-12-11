@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{npm_virtual::NpmVirtualConfig, validate_virtual_config};
+use crate::repository::proxy::release_age::ReleaseAgeConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(tag = "type", content = "config")]
@@ -21,6 +22,9 @@ pub enum NPMRegistryConfig {
 pub struct NpmProxyConfig {
     #[serde(default)]
     pub routes: Vec<NpmProxyRoute>,
+    /// Minimum release age policy for upstream versions.
+    #[serde(flatten)]
+    pub release_age: ReleaseAgeConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

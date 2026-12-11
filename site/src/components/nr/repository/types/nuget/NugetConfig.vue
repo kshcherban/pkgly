@@ -14,6 +14,7 @@
         placeholder="https://api.nuget.org/v3/index.json"
         required
       >Upstream Service Index URL</TextInput>
+      <ReleaseAgeSettings v-if="value.type === 'Proxy'" v-model="value.config" />
       <ProxyCacheNotice class="mt-2" />
     </div>
 
@@ -112,6 +113,7 @@ import TextInput from "@/components/form/text/TextInput.vue";
 import SubmitButton from "@/components/form/SubmitButton.vue";
 import http from "@/http";
 import ProxyCacheNotice from "@/components/nr/repository/ProxyCacheNotice.vue";
+import ReleaseAgeSettings from "@/components/nr/repository/ReleaseAgeSettings.vue";
 import { useRepositoryStore } from "@/stores/repositories";
 import type { RepositoryWithStorageName } from "@/types/repository";
 import { defaultProxy, defaultVirtual, type NugetConfigType, type NugetVirtualConfigType } from "./nuget";

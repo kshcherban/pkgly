@@ -6,6 +6,7 @@
 //! keeping existing implementations unchanged.
 
 pub mod base_proxy;
+pub mod release_age;
 
 // Re-export the main proxy repository types so callers can opt into
 // format-specific proxies from a single place without depending on

@@ -6,7 +6,9 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::repository::r#virtual::config::VirtualRepositoryConfig;
+use crate::repository::{
+    proxy::release_age::ReleaseAgeConfig, r#virtual::config::VirtualRepositoryConfig,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(tag = "type", content = "config")]
@@ -20,6 +22,9 @@ pub enum NugetRepositoryConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NugetProxyConfig {
     pub upstream_url: ProxyURL,
+    /// Minimum release age policy for upstream versions.
+    #[serde(flatten)]
+    pub release_age: ReleaseAgeConfig,
 }
 
 #[derive(Debug, Clone, Default)]

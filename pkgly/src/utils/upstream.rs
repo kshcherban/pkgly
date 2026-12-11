@@ -56,12 +56,33 @@ impl crate::utils::IntoErrorResponse for UpstreamError {
     }
 }
 
+/// Maximum number of redirects followed for one upstream request.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Builds the HTTP client every upstream request must use.
+///
+/// Redirects are followed, because registries commonly answer artifact
+/// downloads with a redirect to object storage (for example a presigned
+/// Cloudflare R2 or S3 URL). Each hop is held to the same egress policy as the
+/// initial URL:
+///
+/// - the redirect URL is checked by [`crate::utils::egress::validate_url`]
+///   (scheme, embedded credentials, literal IP addresses) before it is
+///   followed, and a rejected hop fails the request;
+/// - the host of every hop is resolved through the egress DNS resolver, which
+///   refuses names that resolve to non-global addresses unless the host or
+///   address is listed in `[security.egress]`;
+/// - at most [`MAX_REDIRECTS`] redirects are followed.
+///
+/// reqwest removes `Authorization`, `Cookie` and `Proxy-Authorization` from a
+/// redirected request whenever the target host or port differs, so upstream
+/// credentials are never forwarded to a redirect target on another host.
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(crate::utils::egress::resolver())
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
+            if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.stop()
             } else if crate::utils::egress::validate_url(attempt.url()).is_err() {
                 attempt.error(crate::utils::egress::EgressBlockedError)
@@ -187,7 +208,15 @@ pub async fn execute(
     }
 
     let start = Instant::now();
-    let response = client.execute(request).instrument(span.clone()).await;
+    // A reqwest error carries the URL of the hop that failed. After a redirect
+    // that is the redirect target, which can be a presigned URL whose query
+    // string is a credential. Drop it: the sanitized request URL is logged
+    // separately and callers must not log or return redirect targets.
+    let response = client
+        .execute(request)
+        .instrument(span.clone())
+        .await
+        .map_err(reqwest::Error::without_url);
 
     match &response {
         Ok(res) => {
