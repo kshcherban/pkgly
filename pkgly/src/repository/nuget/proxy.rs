@@ -25,6 +25,7 @@ use super::{
         save_text_cache, service_index, upsert_proxy_metadata,
     },
 };
+use crate::utils::upstream::{OutOfScope, ScopedClients, UrlScope};
 use crate::{
     app::Pkgly,
     repository::{
@@ -82,7 +83,9 @@ pub struct NugetProxyInner {
     pub site: Pkgly,
     pub active: bool,
     pub upstream_url: ProxyURL,
-    pub client: reqwest::Client,
+    pub clients: ScopedClients,
+    /// The origin of the configured upstream service index.
+    scope: UrlScope,
     resources: AsyncRwLock<Option<ProxyResources>>,
     release_age: RwLock<Option<ReleaseAgePolicy>>,
     publish_times: moka::future::Cache<String, Arc<PublishTimes>>,
@@ -100,15 +103,17 @@ impl NugetProxy {
         repository: DBRepository,
         config: NugetProxyConfig,
     ) -> Result<Self, RepositoryFactoryError> {
-        let client = crate::utils::upstream::client_builder()
-            .user_agent("Pkgly NuGet Proxy")
-            .build()
-            .map_err(|err| {
-                RepositoryFactoryError::InvalidConfig(
-                    super::NugetRepositoryConfigType::get_type_static(),
-                    err.to_string(),
-                )
-            })?;
+        let invalid = |message: String| {
+            RepositoryFactoryError::InvalidConfig(
+                super::NugetRepositoryConfigType::get_type_static(),
+                message,
+            )
+        };
+        let clients =
+            ScopedClients::build("Pkgly NuGet Proxy").map_err(|err| invalid(err.to_string()))?;
+        let scope = Url::parse(config.upstream_url.as_str())
+            .map(|url| UrlScope::origin_of(&url))
+            .map_err(|err| invalid(err.to_string()))?;
         Ok(Self(Arc::new(NugetProxyInner {
             id: repository.id,
             name: repository.name.to_string(),
@@ -117,7 +122,8 @@ impl NugetProxy {
             site,
             active: repository.active,
             upstream_url: config.upstream_url,
-            client,
+            clients,
+            scope,
             resources: AsyncRwLock::new(None),
             release_age: RwLock::new(ReleaseAgePolicy::from_config(&config.release_age)),
             publish_times: moka::future::Cache::builder()
@@ -157,6 +163,25 @@ impl NugetProxy {
         base_repository_path(&storage, &self.0.name)
     }
 
+    /// Sends a GET to the upstream feed.
+    ///
+    /// Every URL the proxy requests after the service index is taken from
+    /// upstream documents: resource bases from the service index, pages and
+    /// catalog leaves from registration documents, and redirect targets. A
+    /// destination on the configured upstream's own origin is held to the
+    /// normal egress policy. Any other destination must be a public one: the
+    /// instance's private egress exceptions are not available to hosts that
+    /// only upstream metadata named.
+    async fn upstream_get(
+        &self,
+        url: Url,
+    ) -> Result<reqwest::Response, crate::utils::upstream::UpstreamError> {
+        self.0
+            .clients
+            .get(url, &self.0.scope, OutOfScope::PublicOnly)
+            .await
+    }
+
     fn upstream_service_index_url(&self) -> Result<Url, NugetError> {
         let upstream = self.0.upstream_url.as_str();
         if upstream.ends_with("/index.json") {
@@ -180,9 +205,7 @@ impl NugetProxy {
         }
 
         let service_index_url = self.upstream_service_index_url()?;
-        let response =
-            crate::utils::upstream::send(&self.0.client, self.0.client.get(service_index_url))
-                .await?;
+        let response = self.upstream_get(service_index_url).await?;
         if !response.status().is_success() {
             return Err(NugetError::InvalidPackage(format!(
                 "NuGet upstream service index returned {}",
@@ -275,11 +298,7 @@ impl NugetProxy {
 
         let mut found = None;
         for upstream_url in upstream_urls {
-            let response = crate::utils::upstream::send(
-                &self.0.client,
-                self.0.client.get(upstream_url.clone()),
-            )
-            .await?;
+            let response = self.upstream_get(upstream_url.clone()).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 continue;
             }
@@ -439,12 +458,14 @@ impl NugetProxy {
             return Ok(times);
         };
         for page in release_age::collect_publish_times(&index, &mut times, &mut unlisted) {
-            // Only follow pages inside the same registration hive.
-            if !page.starts_with(&format!("{base}/")) {
+            // Only follow pages inside the same registration hive. The check
+            // runs on the parsed URL so `..` segments cannot escape the hive.
+            let page = Url::parse(&page)?;
+            if !page.as_str().starts_with(&format!("{base}/")) {
                 warn!(%page, "Ignoring NuGet registration page outside the upstream hive");
                 continue;
             }
-            if let Some(page) = self.fetch_registration_document(Url::parse(&page)?).await? {
+            if let Some(page) = self.fetch_registration_document(page).await? {
                 release_age::collect_publish_times(&page, &mut times, &mut unlisted);
             }
         }
@@ -507,7 +528,9 @@ impl NugetProxy {
             return Some(created);
         }
         // Only the catalog the upstream service index advertises is trusted.
-        if !catalog_base.is_some_and(|base| catalog_entry.starts_with(base)) {
+        // The check runs on the parsed URL so `..` segments cannot escape it.
+        let url = Url::parse(catalog_entry).ok()?;
+        if !catalog_base.is_some_and(|base| url.as_str().starts_with(base)) {
             warn!(%catalog_entry, "Ignoring NuGet catalog entry outside the upstream catalog");
             return None;
         }
@@ -516,7 +539,6 @@ impl NugetProxy {
             return None;
         }
         *budget -= 1;
-        let url = Url::parse(catalog_entry).ok()?;
         let leaf = match self.fetch_registration_document(url).await {
             Ok(leaf) => leaf?,
             Err(error) => {
@@ -533,8 +555,7 @@ impl NugetProxy {
     }
 
     async fn fetch_registration_document(&self, url: Url) -> Result<Option<Value>, NugetError> {
-        let response =
-            crate::utils::upstream::send(&self.0.client, self.0.client.get(url.clone())).await?;
+        let response = self.upstream_get(url.clone()).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -581,9 +602,7 @@ impl NugetProxy {
                 .await?
                 .into());
         }
-        let response =
-            crate::utils::upstream::send(&self.0.client, self.0.client.get(upstream_url.clone()))
-                .await?;
+        let response = self.upstream_get(upstream_url.clone()).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(RepoResponse::basic_text_response(
                 StatusCode::NOT_FOUND,
@@ -653,9 +672,7 @@ impl NugetProxy {
                 &method, xml,
             )));
         }
-        let response =
-            crate::utils::upstream::send(&self.0.client, self.0.client.get(upstream_url.clone()))
-                .await?;
+        let response = self.upstream_get(upstream_url.clone()).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(RepoResponse::basic_text_response(
                 StatusCode::NOT_FOUND,
@@ -684,7 +701,12 @@ impl NugetProxy {
             return Ok(RepoResponse::unauthorized());
         }
 
+        // A trailing slash names the same resource, so it is routed, checked
+        // against the release age policy and cached exactly like the path
+        // without it.
         let path = request.path.to_string();
+        let path = path.trim_end_matches('/');
+        let cache_path = StoragePath::from(path);
         let method = request.parts.method.clone();
         let local_base =
             external_repository_base(&self.site(), Some(&request.parts), &self.base_path());
@@ -713,7 +735,7 @@ impl NugetProxy {
             return self
                 .fetch_json(
                     vec![upstream],
-                    &request.path,
+                    &cache_path,
                     method.clone(),
                     &local_base,
                     false,
@@ -747,7 +769,7 @@ impl NugetProxy {
                 "{}/{}/{}/{}",
                 resources.flatcontainer_base, parts[2], parts[3], parts[4]
             ))?;
-            return self.fetch_binary(upstream, &request.path).await;
+            return self.fetch_binary(upstream, &cache_path).await;
         }
         if parts.len() == 5
             && parts[0] == "v3"
@@ -762,7 +784,7 @@ impl NugetProxy {
                 resources.flatcontainer_base, parts[2], parts[3], parts[4]
             ))?;
             return self
-                .fetch_nuspec(upstream, &request.path, method.clone())
+                .fetch_nuspec(upstream, &cache_path, method.clone())
                 .await;
         }
         if parts.len() == 4
@@ -772,7 +794,7 @@ impl NugetProxy {
         {
             let upstream = resources.registration_urls(&format!("{}/index.json", parts[2]))?;
             return self
-                .fetch_registration(parts[2], upstream, &request.path, method, &local_base)
+                .fetch_registration(parts[2], upstream, &cache_path, method, &local_base)
                 .await;
         }
         // Pages of packages with many versions are not inlined in the index:
@@ -786,7 +808,7 @@ impl NugetProxy {
             let upstream = resources
                 .registration_urls(&format!("{}/page/{}/{}", parts[2], parts[4], parts[5]))?;
             return self
-                .fetch_registration(parts[2], upstream, &request.path, method, &local_base)
+                .fetch_registration(parts[2], upstream, &cache_path, method, &local_base)
                 .await;
         }
         if parts.len() == 4
@@ -800,7 +822,7 @@ impl NugetProxy {
             }
             let upstream = resources.registration_urls(&format!("{}/{}", parts[2], parts[3]))?;
             return self
-                .fetch_json(upstream, &request.path, method, &local_base, true, |_| true)
+                .fetch_json(upstream, &cache_path, method, &local_base, true, |_| true)
                 .await;
         }
 

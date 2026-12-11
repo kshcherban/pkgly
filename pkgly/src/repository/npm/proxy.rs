@@ -50,7 +50,10 @@ use crate::{
         proxy_indexing::{DatabaseProxyIndexer, ProxyIndexing, ProxyIndexingError},
         utils::can_read_repository,
     },
-    utils::{ResponseBuilder, upstream::sanitize_url_for_logging},
+    utils::{
+        ResponseBuilder,
+        upstream::{OutOfScope, ScopedClients, sanitize_url_for_logging},
+    },
 };
 
 /// Inner state for the NPM proxy repository.
@@ -65,7 +68,8 @@ pub struct NpmProxyInner {
     pub storage: DynStorage,
     pub site: Pkgly,
     pub routes: RwLock<Vec<NpmProxyRoute>>,
-    pub client: reqwest::Client,
+    pub clients: ScopedClients,
+    scope: RwLock<ProxyScope>,
     pub active: bool,
     pub indexer: Arc<dyn ProxyIndexing>,
     pub release_age: RwLock<Option<ReleaseAgePolicy>>,
@@ -215,15 +219,14 @@ impl NpmProxyRegistry {
         repository: DBRepository,
         config: NpmProxyConfig,
     ) -> Result<Self, RepositoryFactoryError> {
-        let client = crate::utils::upstream::client_builder()
-            .user_agent("Pkgly NPM Proxy")
-            .build()
-            .map_err(|err| {
-                RepositoryFactoryError::InvalidConfig(
-                    NPMRegistryConfigType::get_type_static(),
-                    err.to_string(),
-                )
-            })?;
+        let clients = ScopedClients::build("Pkgly NPM Proxy").map_err(|err| {
+            RepositoryFactoryError::InvalidConfig(
+                NPMRegistryConfigType::get_type_static(),
+                err.to_string(),
+            )
+        })?;
+        let routes = normalize_routes(config.routes);
+        let scope = ProxyScope::new(&routes, &config.trusted_tarball_origins);
         let indexer: Arc<dyn ProxyIndexing> =
             Arc::new(DatabaseProxyIndexer::new(site.clone(), repository.id));
         Ok(Self(Arc::new(NpmProxyInner {
@@ -232,8 +235,9 @@ impl NpmProxyRegistry {
             visibility: RwLock::new(repository.visibility),
             storage,
             site: site.clone(),
-            routes: RwLock::new(normalize_routes(config.routes)),
-            client,
+            routes: RwLock::new(routes),
+            clients,
+            scope: RwLock::new(scope),
             active: repository.active,
             indexer,
             release_age: RwLock::new(ReleaseAgePolicy::from_config(&config.release_age)),
@@ -251,6 +255,28 @@ impl NpmProxyRegistry {
     }
     fn routes(&self) -> RwLockReadGuard<'_, Vec<NpmProxyRoute>> {
         self.0.routes.read()
+    }
+
+    fn scope(&self) -> ProxyScope {
+        self.0.scope.read().clone()
+    }
+
+    /// Sends a request to a configured route. Redirects may leave the
+    /// repository scope only for a public destination.
+    async fn send_to_route(
+        &self,
+        method: http::Method,
+        url: &Url,
+    ) -> Result<reqwest::Response, crate::utils::upstream::UpstreamError> {
+        self.0
+            .clients
+            .send(
+                method,
+                url.clone(),
+                &self.scope().all,
+                OutOfScope::PublicOnly,
+            )
+            .await
     }
 
     fn indexer(&self) -> &Arc<dyn ProxyIndexing> {
@@ -363,15 +389,16 @@ impl NpmProxyRegistry {
     /// egress policy. Only the original `url` is logged, cached or indexed.
     async fn fetch_tarball(
         &self,
-        url: &Url,
+        candidate: &TarballCandidate,
         cache_path: &StoragePath,
     ) -> Result<bool, NPMRegistryError> {
+        let url = &candidate.url;
         let logged_url = sanitize_url_for_logging(url);
-        let response = match crate::utils::upstream::send(
-            &self.0.client,
-            self.0.client.get(url.clone()),
-        )
-        .await
+        let response = match self
+            .0
+            .clients
+            .get(url.clone(), &self.scope().all, candidate.outside_scope)
+            .await
         {
             Ok(response) => response,
             Err(error) => {
@@ -462,9 +489,19 @@ impl NpmProxyRegistry {
             .as_deref()
             .and_then(|bytes| tarball::declared_tarball_url(bytes, request));
         let routes = self.routes().clone();
+        let scope = self.scope();
         let cache_path = request.cache_path();
-        for url in tarball::upstream_tarball_candidates(&routes, request, declared.as_ref()) {
-            if self.fetch_tarball(&url, &cache_path).await? {
+        if let Some(declared) = declared.as_ref().filter(|url| !scope.all.contains(url)) {
+            debug!(
+                package = %request.package,
+                url = %sanitize_url_for_logging(declared),
+                "Ignoring declared npm tarball URL outside the repository scope"
+            );
+        }
+        for candidate in
+            tarball::upstream_tarball_candidates(&routes, &scope, request, declared.as_ref())
+        {
+            if self.fetch_tarball(&candidate, &cache_path).await? {
                 return Ok(TarballLookup::Cached(cache_path));
             }
         }
@@ -521,8 +558,7 @@ impl NpmProxyRegistry {
             let Some(url) = build_url(&route.url, path.clone(), query) else {
                 continue;
             };
-            match crate::utils::upstream::send(&self.0.client, self.0.client.get(url.clone())).await
-            {
+            match self.send_to_route(http::Method::GET, &url).await {
                 Ok(response) => {
                     if response.status().is_success() {
                         let bytes =
@@ -604,9 +640,7 @@ impl NpmProxyRegistry {
                 continue;
             };
             if !include_body {
-                match crate::utils::upstream::send(&self.0.client, self.0.client.head(url.clone()))
-                    .await
-                {
+                match self.send_to_route(http::Method::HEAD, &url).await {
                     Ok(response) if response.status().is_success() => {
                         return Ok(Some(build_head_response(response)));
                     }
@@ -631,8 +665,7 @@ impl NpmProxyRegistry {
                 }
             }
 
-            match crate::utils::upstream::send(&self.0.client, self.0.client.get(url.clone())).await
-            {
+            match self.send_to_route(http::Method::GET, &url).await {
                 Ok(response) => {
                     if response.status().is_success() {
                         if include_body {
@@ -727,8 +760,10 @@ impl Repository for NpmProxyRegistry {
             Some(NPMRegistryConfig::Proxy(config)) => config,
             _ => NpmProxyConfig::default(),
         };
+        let routes = normalize_routes(config.routes);
         *self.0.release_age.write() = ReleaseAgePolicy::from_config(&config.release_age);
-        *self.0.routes.write() = normalize_routes(config.routes);
+        *self.0.scope.write() = ProxyScope::new(&routes, &config.trusted_tarball_origins);
+        *self.0.routes.write() = routes;
         Ok(())
     }
 
@@ -763,7 +798,9 @@ impl Repository for NpmProxyRegistry {
                 return Ok(RepoResponse::unauthorized());
             }
 
-            let path = request.path.clone();
+            // `vite/-/vite-1.0.0.tgz/` names the same resource as the path
+            // without the slash, so it gets the same release age decision.
+            let path = canonical_request_path(&request.path);
 
             let tarball_cache_path = cache_path_for_npm_proxy(&path);
             let cache_path = tarball_cache_path
@@ -773,6 +810,7 @@ impl Repository for NpmProxyRegistry {
             let storage = this.storage();
             let policy = this.release_age_policy();
 
+            // Only the registry root is left as a directory here.
             if path.is_directory() {
                 if let Some(response) = this
                     .proxy_passthrough(&path, query.as_deref(), true)
@@ -875,13 +913,14 @@ impl Repository for NpmProxyRegistry {
                 return Ok(RepoResponse::unauthorized());
             }
 
-            let path = request.path.clone();
+            let path = canonical_request_path(&request.path);
 
             let tarball_cache_path = cache_path_for_npm_proxy(&path);
             let is_metadata = tarball_cache_path.is_none();
             let cache_path =
                 tarball_cache_path.unwrap_or_else(|| metadata_cache_path_for_npm_proxy(&path));
 
+            // Only the registry root is left as a directory here.
             if path.is_directory() {
                 if let Some(response) = this
                     .proxy_passthrough(&path, query.as_deref(), false)
@@ -900,9 +939,9 @@ impl Repository for NpmProxyRegistry {
                 return this.serve_tarball(&tarball, policy.as_ref(), false).await;
             }
 
-            if let Some(policy) = policy
+            if let Some(policy) = policy.as_ref()
                 && let Some(response) = this
-                    .enforce_release_age(request.as_ref(), &path, &policy, false)
+                    .enforce_release_age(request.as_ref(), &path, policy, false)
                     .await?
             {
                 return Ok(response);
@@ -928,9 +967,12 @@ impl Repository for NpmProxyRegistry {
                 }
             }
 
-            if let Some(response) = this
-                .proxy_passthrough(&path, query.as_deref(), false)
-                .await?
+            // As in GET: passthrough responses are not filtered, so they are
+            // skipped while a policy is active.
+            if policy.is_none()
+                && let Some(response) = this
+                    .proxy_passthrough(&path, query.as_deref(), false)
+                    .await?
             {
                 return Ok(response);
             }
@@ -940,6 +982,22 @@ impl Repository for NpmProxyRegistry {
                 "File not found",
             ))
         }
+    }
+}
+
+/// Drops the trailing slash from every request path except the registry root.
+///
+/// A trailing slash marks a [`StoragePath`] as a directory, and directory
+/// requests are passed straight to the upstream. The upstream URL builder
+/// ignores that slash, so `<pkg>/-/<file>.tgz/` would otherwise fetch the same
+/// tarball as the canonical path while skipping the release age policy.
+fn canonical_request_path(path: &StoragePath) -> StoragePath {
+    let text = path.to_string();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        path.clone()
+    } else {
+        StoragePath::from(trimmed)
     }
 }
 
@@ -974,7 +1032,7 @@ mod tests;
 mod release_age;
 mod tarball;
 
-use tarball::{TarballRequest, rewrite_manifest_tarball};
+use tarball::{ProxyScope, TarballCandidate, TarballRequest, rewrite_manifest_tarball};
 
 fn npm_package_components(path: &StoragePath) -> Option<(String, String)> {
     let components: Vec<String> = path.clone().into_iter().map(String::from).collect();

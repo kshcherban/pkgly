@@ -106,6 +106,12 @@ fn page(base: &str, hive: &str, leaves: Vec<Value>) -> (String, Value) {
 /// - `2.2.0` listed, fresh: blocked.
 /// - `3.0.0` listed, fresh, alone on its page: blocked, page dropped.
 async fn fake_feed() -> (SocketAddr, Arc<FakeFeed>) {
+    fake_feed_with_catalog(None).await
+}
+
+/// Like [`fake_feed`], with the catalog (service index resource and every
+/// `catalogEntry.@id`) moved to `catalog_origin` when given.
+async fn fake_feed_with_catalog(catalog_origin: Option<SocketAddr>) -> (SocketAddr, Arc<FakeFeed>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let base = format!("http://{address}");
@@ -191,6 +197,15 @@ async fn fake_feed() -> (SocketAddr, Arc<FakeFeed>) {
     );
     documents.insert(legacy_path.replace("/demo/", "/legacy/"), legacy_page);
 
+    if let Some(origin) = catalog_origin {
+        for document in documents.values_mut() {
+            let moved = document.to_string().replace(
+                &format!("{base}/catalog/"),
+                &format!("http://{origin}/catalog/"),
+            );
+            *document = serde_json::from_str(&moved).unwrap();
+        }
+    }
     let feed = Arc::new(FakeFeed {
         documents,
         requests: Mutex::default(),
@@ -382,6 +397,25 @@ async fn nuget_proxy_serves_filtered_registration_pages_and_blocks_recently_unli
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
         assert!(body.contains(blocked), "{path}: {body}");
     }
+    // A trailing slash is the same resource: same decision, not a way around.
+    for path in [
+        "v3/flatcontainer/demo/2.1.0/demo.2.1.0.nupkg/",
+        "v3/flatcontainer/demo/2.2.0/demo.nuspec/",
+        "v3/registration/demo/2.2.0.json/",
+        "v3/registration/demo/page/3.0.0/3.0.0.json/",
+    ] {
+        let (status, body) = nuget_get(&site, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        assert!(body.contains(blocked), "{path}: {body}");
+    }
+    let flat = nuget_json(&site, "v3/flatcontainer/demo/index.json/").await;
+    assert_eq!(
+        flat["versions"],
+        json!(["1.0.0", "1.1.0", "1.2.0", "2.0.0"])
+    );
+    let index = nuget_json(&site, "v3/registration/demo/index.json/").await;
+    assert_eq!(index["count"], 2);
+
     let leaf = nuget_json(&site, "v3/registration/demo/1.2.0.json").await;
     assert_eq!(leaf["catalogEntry"]["version"], "1.2.0");
 
@@ -445,4 +479,44 @@ async fn nuget_proxy_reports_unverifiable_release_age_as_bad_gateway_and_reads_t
             "/reg2/legacy/page/0.5.0/0.5.0.json",
         ]
     );
+}
+
+/// The service index and registration documents are upstream metadata. A
+/// resource they place on another host is only fetched if that host is public:
+/// a private destination allowed by the instance-wide egress policy (here a
+/// second loopback server) is outside this repository's scope.
+#[tokio::test]
+async fn nuget_proxy_does_not_follow_metadata_to_private_hosts_outside_the_upstream_origin() {
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir().unwrap();
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&hits);
+    let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let internal = internal_listener.local_addr().unwrap();
+    let app = Router::new().fallback(move |uri: http::Uri| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().unwrap().push(uri.path().to_owned());
+            axum::Json(json!({ "created": OLD }))
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(internal_listener, app).await;
+    });
+
+    let (upstream, _feed) = fake_feed_with_catalog(Some(internal)).await;
+    let site = nuget_proxy_site(&db, root.path(), upstream).await;
+
+    // 1.2.0 needs a catalog lookup to prove its age. The catalog is on the
+    // internal host, so the lookup is refused and the version stays blocked.
+    let flat = nuget_json(&site, "v3/flatcontainer/demo/index.json").await;
+    assert_eq!(flat["versions"], json!(["1.0.0", "1.1.0", "2.0.0"]));
+    let (status, body) = nuget_get(&site, "v3/flatcontainer/demo/1.2.0/demo.1.2.0.nupkg").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("minimum release age"), "{body}");
+
+    let hits = hits.lock().unwrap().clone();
+    assert!(hits.is_empty(), "internal host was contacted: {hits:?}");
 }

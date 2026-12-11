@@ -247,3 +247,178 @@ async fn request_errors_do_not_expose_the_failing_url() {
     let rendered = format!("{error} {error:?}");
     assert!(!rendered.contains("presigned-secret"), "{rendered}");
 }
+
+fn scope(prefixes: &[&str]) -> super::UrlScope {
+    super::UrlScope::new(
+        prefixes
+            .iter()
+            .map(|prefix| Url::parse(prefix).expect("prefix")),
+    )
+}
+
+#[test]
+fn url_scope_matches_origin_and_whole_path_segments() {
+    let scope = scope(&["https://registry.example.com/npm/", "http://127.0.0.1:8080"]);
+    for inside in [
+        "https://registry.example.com/npm",
+        "https://registry.example.com/npm/vite/-/vite-1.0.0.tgz",
+        "https://registry.example.com:443/npm/vite?x=1",
+        "http://127.0.0.1:8080/anything/at/all",
+    ] {
+        assert!(
+            scope.contains(&Url::parse(inside).expect("url")),
+            "{inside}"
+        );
+    }
+    for outside in [
+        "https://registry.example.com/",
+        "https://registry.example.com/npm-private/vite",
+        "https://registry.example.com/npm/../admin",
+        "https://registry.example.com/npm/%2e%2e/admin",
+        "https://registry.example.com/npm/a%2F..%2F..%2Fadmin",
+        "http://registry.example.com/npm/vite",
+        "https://registry.example.com:8443/npm/vite",
+        "https://registry.example.com.evil.test/npm/vite",
+        "http://127.0.0.1:8081/",
+        "http://127.0.0.1/",
+    ] {
+        assert!(
+            !scope.contains(&Url::parse(outside).expect("url")),
+            "{outside}"
+        );
+    }
+    let origin = super::UrlScope::origin_of(
+        &Url::parse("https://api.nuget.org/v3/index.json?x=1").expect("url"),
+    );
+    assert!(origin.contains(&Url::parse("https://api.nuget.org/v3-flatcontainer/a").expect("url")));
+    assert!(!origin.contains(&Url::parse("https://nuget.org/").expect("url")));
+}
+
+fn scoped_clients() -> super::ScopedClients {
+    install_default_policy();
+    super::ScopedClients::build("pkgly-test").expect("scoped clients")
+}
+
+/// The loopback test servers are reachable through the instance-wide egress
+/// policy (the test policy allows 127.0.0.1), like an internal service that an
+/// operator allowed for some other integration. That must not be enough.
+#[tokio::test]
+async fn scoped_redirect_to_a_globally_allowed_private_host_outside_the_scope_is_refused() {
+    let clients = scoped_clients();
+    let (internal, recorded) = spawn_recorder("127.0.0.1:0").await;
+    let registry = spawn_redirector(|_| format!("http://{internal}/internal/secret")).await;
+    let scope = scope(&[&format!("http://{registry}/")]);
+    let start = Url::parse(&format!("http://{registry}/vite.tgz")).expect("url");
+
+    for outside in [super::OutOfScope::PublicOnly, super::OutOfScope::Refuse] {
+        let error = clients
+            .get(start.clone(), &scope, outside)
+            .await
+            .expect_err("out-of-scope private destination must be refused");
+        assert!(
+            crate::utils::egress::is_egress_blocked(&error),
+            "{outside:?}: {error:?}"
+        );
+    }
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scoped_redirect_to_a_public_host_is_followed_only_when_the_caller_allows_it() {
+    let clients = scoped_clients();
+    let (objects, recorded) = spawn_recorder("127.0.0.1:0").await;
+    // Stand-in for public object storage (R2, S3).
+    crate::utils::egress::test_public::mark(objects);
+    let registry =
+        spawn_redirector(|_| format!("http://{objects}/bucket/vite.tgz?X-Amz-Signature=s")).await;
+    let scope = scope(&[&format!("http://{registry}/")]);
+    let start = Url::parse(&format!("http://{registry}/vite.tgz")).expect("url");
+
+    let response = clients
+        .get(start.clone(), &scope, super::OutOfScope::PublicOnly)
+        .await
+        .expect("public redirect target is followed");
+    assert_eq!(response.text().await.expect("body"), "payload");
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 1);
+
+    let error = clients
+        .get(start, &scope, super::OutOfScope::Refuse)
+        .await
+        .expect_err("a metadata-directed fetch may not leave the scope");
+    assert!(crate::utils::egress::is_egress_blocked(&error), "{error:?}");
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scoped_redirect_inside_the_scope_is_followed() {
+    let clients = scoped_clients();
+    let (objects, recorded) = spawn_recorder("127.0.0.1:0").await;
+    let registry = spawn_redirector(|_| format!("http://{objects}/blobs/vite.tgz")).await;
+    let scope = scope(&[
+        &format!("http://{registry}/"),
+        &format!("http://{objects}/blobs/"),
+    ]);
+    let start = Url::parse(&format!("http://{registry}/vite.tgz")).expect("url");
+
+    let response = clients
+        .get(start, &scope, super::OutOfScope::Refuse)
+        .await
+        .expect("in-scope redirect is followed");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scoped_requests_refuse_an_initial_url_outside_the_scope() {
+    let clients = scoped_clients();
+    let (internal, recorded) = spawn_recorder("127.0.0.1:0").await;
+    let scope = scope(&["https://registry.example.com/npm/"]);
+    let start = Url::parse(&format!("http://{internal}/x")).expect("url");
+
+    for outside in [super::OutOfScope::PublicOnly, super::OutOfScope::Refuse] {
+        assert!(clients.get(start.clone(), &scope, outside).await.is_err());
+    }
+    assert_eq!(recorded.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scoped_redirect_loops_stop_after_the_hop_limit() {
+    let clients = scoped_clients();
+    let registry = spawn_redirector(|own| format!("http://{own}/again")).await;
+    let scope = scope(&[&format!("http://{registry}/")]);
+    let start = Url::parse(&format!("http://{registry}/start")).expect("url");
+
+    let response = clients
+        .get(start, &scope, super::OutOfScope::Refuse)
+        .await
+        .expect("the last redirect response is returned");
+    assert_eq!(response.status(), http::StatusCode::FOUND);
+}
+
+#[test]
+fn public_url_validation_ignores_private_egress_exceptions() {
+    let policy =
+        crate::utils::egress::EgressPolicy::from_settings(&crate::app::config::EgressSettings {
+            allowed_hosts: vec!["10.0.0.5".into()],
+            allowed_cidrs: vec!["10.0.0.0/8".into()],
+        })
+        .expect("policy");
+    let internal = Url::parse("http://10.0.0.5:8080/x").expect("url");
+    assert!(policy.validate_url(&internal).is_ok());
+    assert!(policy.validate_public_url(&internal).is_err());
+    assert!(
+        policy
+            .validate_public_url(&Url::parse("https://8.8.8.8/").expect("url"))
+            .is_ok()
+    );
+    assert!(
+        policy
+            .validate_public_url(&Url::parse("ftp://8.8.8.8/").expect("url"))
+            .is_err()
+    );
+    assert!(
+        policy
+            .validate_public_url(&Url::parse("https://user:pw@8.8.8.8/").expect("url"))
+            .is_err()
+    );
+}

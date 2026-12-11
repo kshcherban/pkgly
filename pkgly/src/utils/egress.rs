@@ -71,6 +71,29 @@ impl EgressPolicy {
         }
     }
 
+    /// Like [`Self::validate_url`], but ignores the `allowed_hosts` and
+    /// `allowed_cidrs` exceptions: only globally routable literal addresses
+    /// pass. Hostnames are checked when resolved by [`PublicOnlyResolver`].
+    pub fn validate_public_url(&self, url: &url::Url) -> Result<(), EgressPolicyError> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(EgressPolicyError::UnsupportedScheme);
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(EgressPolicyError::Credentials);
+        }
+        let address = match url.host() {
+            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+            Some(url::Host::Domain(_)) => return Ok(()),
+            None => return Err(EgressPolicyError::MissingHost),
+        };
+        if nr_core::egress::is_global(address) {
+            Ok(())
+        } else {
+            Err(EgressPolicyError::Blocked)
+        }
+    }
+
     fn validate_address(&self, host: &str, address: IpAddr) -> Result<(), EgressPolicyError> {
         let host_allowed = self
             .allowed_hosts
@@ -123,6 +146,49 @@ fn global() -> EgressPolicy {
 
 pub fn validate_url(url: &url::Url) -> Result<(), EgressPolicyError> {
     global().validate_url(url)
+}
+
+/// Validates `url` as a public internet destination: the private-destination
+/// exceptions in `[security.egress]` do not apply.
+///
+/// Used for destinations a repository did not configure itself (a redirect
+/// target, a resource advertised by upstream metadata). The exceptions are
+/// shared by the whole instance, so honouring them here would let one
+/// repository's upstream reach an internal service that was allowed for a
+/// different integration.
+pub fn validate_public_url(url: &url::Url) -> Result<(), EgressPolicyError> {
+    #[cfg(test)]
+    if test_public::contains(url) {
+        return Ok(());
+    }
+    global().validate_public_url(url)
+}
+
+/// Test-only registry of loopback servers that stand in for public hosts.
+#[cfg(test)]
+pub mod test_public {
+    use std::{
+        collections::HashSet,
+        sync::{LazyLock, Mutex},
+    };
+
+    static PUBLIC: LazyLock<Mutex<HashSet<(String, u16)>>> = LazyLock::new(Mutex::default);
+
+    /// Makes [`super::validate_public_url`] treat `address` as a public host.
+    pub fn mark(address: std::net::SocketAddr) {
+        if let Ok(mut public) = PUBLIC.lock() {
+            public.insert((address.ip().to_string(), address.port()));
+        }
+    }
+
+    pub(super) fn contains(url: &url::Url) -> bool {
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return false;
+        };
+        PUBLIC
+            .lock()
+            .is_ok_and(|public| public.contains(&(host.to_owned(), port)))
+    }
 }
 
 /// Validates a repository proxy route URL against the egress policy.
@@ -199,6 +265,38 @@ impl Resolve for SafeResolver {
 
 pub fn resolver() -> Arc<SafeResolver> {
     Arc::new(SafeResolver)
+}
+
+/// DNS resolver that only returns globally routable addresses, ignoring the
+/// `[security.egress]` exceptions. See [`validate_public_url`].
+#[derive(Debug, Clone)]
+pub struct PublicOnlyResolver;
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+                .collect::<Vec<_>>();
+            if addresses.is_empty()
+                || addresses
+                    .iter()
+                    .any(|address| !nr_core::egress::is_global(address.ip()))
+            {
+                return Err(
+                    Box::new(EgressBlockedError) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            let addrs: Addrs = Box::new(addresses.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+pub fn public_only_resolver() -> Arc<PublicOnlyResolver> {
+    Arc::new(PublicOnlyResolver)
 }
 
 #[cfg(test)]

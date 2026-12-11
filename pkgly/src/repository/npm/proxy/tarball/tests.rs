@@ -31,12 +31,34 @@ fn rewritten(name: &str, tarball: &str) -> String {
         .to_owned()
 }
 
-fn candidates(routes: &[NpmProxyRoute], path: &str, declared: Option<&str>) -> Vec<String> {
-    let declared = declared.map(|url| Url::parse(url).expect("declared url"));
-    upstream_tarball_candidates(routes, &request(path), declared.as_ref())
+/// Candidate URLs with `+` (redirects may reach public hosts outside the
+/// scope) or `=` (every hop must stay inside the scope) in front.
+fn candidates_with(
+    routes: &[NpmProxyRoute],
+    trusted: &[&str],
+    path: &str,
+    declared: Option<&str>,
+) -> Vec<String> {
+    let trusted: Vec<ProxyURL> = trusted
         .iter()
-        .map(Url::to_string)
+        .map(|url| ProxyURL::try_from((*url).to_owned()).expect("trusted url"))
+        .collect();
+    let scope = ProxyScope::new(routes, &trusted);
+    let declared = declared.map(|url| Url::parse(url).expect("declared url"));
+    upstream_tarball_candidates(routes, &scope, &request(path), declared.as_ref())
+        .iter()
+        .map(|candidate| {
+            let mark = match candidate.outside_scope {
+                OutOfScope::PublicOnly => '+',
+                OutOfScope::Refuse => '=',
+            };
+            format!("{mark}{}", candidate.url)
+        })
         .collect()
+}
+
+fn candidates(routes: &[NpmProxyRoute], path: &str, declared: Option<&str>) -> Vec<String> {
+    candidates_with(routes, &[], path, declared)
 }
 
 #[test]
@@ -325,32 +347,52 @@ fn plain_npmjs_uses_the_declared_url_once() {
             "left-pad/-/left-pad-1.3.0.tgz",
             Some("https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"),
         ),
-        ["https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
+        ["+https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
     );
 }
 
 #[test]
-fn same_origin_prefixed_tarballs_are_fetched_where_upstream_says() {
-    let routes = [route("https://libraries.cgr.dev/javascript")];
+fn declared_urls_under_a_route_are_fetched_where_upstream_says() {
+    let routes = [route("https://registry.example.com/npm")];
     assert_eq!(
         candidates(
             &routes,
             "vite/-/vite-8.4.1.tgz",
-            Some("https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz"),
+            Some("https://registry.example.com/npm/blobs/ab/vite-8.4.1.tgz"),
         ),
         [
-            "https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz",
-            "https://libraries.cgr.dev/javascript/vite/-/vite-8.4.1.tgz",
+            "+https://registry.example.com/npm/blobs/ab/vite-8.4.1.tgz",
+            "+https://registry.example.com/npm/vite/-/vite-8.4.1.tgz",
         ]
     );
 }
 
+/// Metadata may not steer the proxy to another path on a route's host: that
+/// host can serve unrelated things (an admin API behind the same gateway).
 #[test]
-fn gateway_routes_are_tried_before_a_foreign_declared_host() {
+fn declared_urls_on_a_route_host_but_outside_its_path_are_dropped() {
+    let routes = [route("https://libraries.cgr.dev/javascript")];
+    for declared in [
+        "https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz",
+        "https://libraries.cgr.dev/admin/secrets",
+        "https://libraries.cgr.dev/javascript/../admin/vite-8.4.1.tgz",
+        "https://libraries.cgr.dev/javascript%2F..%2Fadmin/vite-8.4.1.tgz",
+        "http://libraries.cgr.dev/javascript/vite/-/vite-8.4.1.tgz",
+        "https://libraries.cgr.dev:8443/javascript/vite/-/vite-8.4.1.tgz",
+    ] {
+        assert_eq!(
+            candidates(&routes, "vite/-/vite-8.4.1.tgz", Some(declared)),
+            ["+https://libraries.cgr.dev/javascript/vite/-/vite-8.4.1.tgz"],
+            "{declared}"
+        );
+    }
+}
+
+#[test]
+fn foreign_declared_hosts_are_never_fetched_unless_trusted() {
     // The route is a gateway in front of the registry; the packument still
-    // advertises the registry's own host, which needs credentials only the
-    // gateway adds. The conventional URL on the route must come first, and it
-    // must never contain the upstream path prefix.
+    // advertises the registry's own host. Only the route is contacted, and the
+    // conventional URL never contains the upstream path prefix.
     let routes = [route("https://pkgly.skyslope.com/chainguard/javascript")];
     for path in [
         "vite/-/vite-8.4.1.tgz",
@@ -362,33 +404,60 @@ fn gateway_routes_are_tried_before_a_foreign_declared_host() {
                 path,
                 Some("https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz"),
             ),
-            [
-                "https://pkgly.skyslope.com/chainguard/javascript/vite/-/vite-8.4.1.tgz",
-                "https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz",
-            ],
+            ["+https://pkgly.skyslope.com/chainguard/javascript/vite/-/vite-8.4.1.tgz"],
             "{path}"
         );
     }
+    // An internal service that the instance-wide egress policy allows for
+    // some other integration is still outside this repository's scope.
+    assert_eq!(
+        candidates(
+            &routes,
+            "vite/-/vite-8.4.1.tgz",
+            Some("http://10.0.0.5:8080/internal/vite-8.4.1.tgz"),
+        ),
+        ["+https://pkgly.skyslope.com/chainguard/javascript/vite/-/vite-8.4.1.tgz"]
+    );
 }
 
 #[test]
-fn cdn_hosts_are_a_fallback_after_every_route() {
+fn trusted_origins_are_a_fallback_after_every_route_and_keep_redirects_in_scope() {
     let routes = [
         route("https://registry.example.com/npm/"),
         route("https://mirror.example.org"),
     ];
+    let trusted = ["https://cdn.example.net/blobs/"];
     assert_eq!(
-        candidates(
+        candidates_with(
             &routes,
+            &trusted,
             "@scope/pkg/-/pkg-1.2.3.tgz",
             Some("https://cdn.example.net/blobs/ab/pkg-1.2.3.tgz"),
         ),
         [
-            "https://registry.example.com/npm/@scope/pkg/-/pkg-1.2.3.tgz",
-            "https://mirror.example.org/@scope/pkg/-/pkg-1.2.3.tgz",
-            "https://cdn.example.net/blobs/ab/pkg-1.2.3.tgz",
+            "+https://registry.example.com/npm/@scope/pkg/-/pkg-1.2.3.tgz",
+            "+https://mirror.example.org/@scope/pkg/-/pkg-1.2.3.tgz",
+            "=https://cdn.example.net/blobs/ab/pkg-1.2.3.tgz",
         ]
     );
+    // Same trusted host, path outside the trusted prefix.
+    for declared in [
+        "https://cdn.example.net/private/pkg-1.2.3.tgz",
+        "https://cdn.example.net/blobs-other/pkg-1.2.3.tgz",
+        "https://cdn.example.net/blobs/../private/pkg-1.2.3.tgz",
+    ] {
+        assert_eq!(
+            candidates_with(
+                &routes,
+                &trusted,
+                "@scope/pkg/-/pkg-1.2.3.tgz",
+                Some(declared)
+            )
+            .len(),
+            2,
+            "{declared}"
+        );
+    }
 }
 
 #[test]
@@ -396,7 +465,7 @@ fn without_a_packument_only_conventional_urls_are_tried() {
     let routes = [route("https://pkgly.skyslope.com/chainguard/javascript")];
     assert_eq!(
         candidates(&routes, "javascript/eslint/-/eslint-8.57.0.tgz", None),
-        ["https://pkgly.skyslope.com/chainguard/javascript/eslint/-/eslint-8.57.0.tgz"]
+        ["+https://pkgly.skyslope.com/chainguard/javascript/eslint/-/eslint-8.57.0.tgz"]
     );
 }
 
@@ -405,7 +474,7 @@ fn conventional_url_keeps_a_package_named_like_the_route_suffix() {
     let routes = [route("https://registry.example.com/npm")];
     assert_eq!(
         candidates(&routes, "npm/-/npm-10.9.0.tgz", None),
-        ["https://registry.example.com/npm/npm/-/npm-10.9.0.tgz"]
+        ["+https://registry.example.com/npm/npm/-/npm-10.9.0.tgz"]
     );
 }
 
@@ -418,6 +487,6 @@ fn non_http_declared_urls_are_never_candidates() {
             "left-pad/-/left-pad-1.3.0.tgz",
             Some("file:///etc/passwd"),
         ),
-        ["https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
+        ["+https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
     );
 }

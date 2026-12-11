@@ -28,6 +28,9 @@ Changes apply as soon as the repository config is saved, with no restart.
 - **Blocked downloads.** Direct requests for a too-new version, such as an
   exact-version manifest or a lockfile that already pins the tarball or
   `.nupkg`, return `404` with a message that names the minimum release age policy.
+- **Trailing slashes.** `<path>/` gets the same decision as `<path>` for `GET`
+  and `HEAD`. A trailing slash is removed before the request is classified, so
+  it cannot turn a tarball or `.nupkg` request into an unchecked passthrough.
 - **Already-cached artifacts.** The policy applies on every request, so an
   artifact cached before the policy was enabled is still refused until it is old
   enough.

@@ -9,6 +9,8 @@ export interface NpmProxyRoute {
 
 export interface NpmProxyConfigType extends ProxyReleaseAgeConfig {
   routes: NpmProxyRoute[];
+  /** Extra URL prefixes (origin plus path) tarballs may be fetched from. */
+  trusted_tarball_origins?: string[];
 }
 
 export interface NpmVirtualMemberConfig {
@@ -46,6 +48,7 @@ export function defaultProxy(): NpmProxyConfigType {
         name: "npmjs",
       },
     ],
+    trusted_tarball_origins: [],
     minimum_release_age_hours: 0,
     release_age_exclusions: [],
   };

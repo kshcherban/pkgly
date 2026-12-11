@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use url::Url;
 
 use super::super::{configs::NpmProxyRoute, utils::extract_version_from_file};
+use crate::utils::upstream::{OutOfScope, UrlScope};
+use nr_core::repository::proxy_url::ProxyURL;
 
 /// A parsed tarball request `[<legacy prefix>/]<name>/-/<file>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,12 +198,6 @@ pub(super) fn declared_tarball_url(bytes: &[u8], request: &TarballRequest) -> Op
         .find(|url| tarball_file_name(url).as_deref() == Some(request.file.as_str()))
 }
 
-fn same_origin(left: &Url, right: &Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-}
-
 /// `<route>/<name>/-/<file>`: the tarball location every npm registry serves.
 fn conventional_url(route: &NpmProxyRoute, request: &TarballRequest) -> Option<Url> {
     let mut url = Url::parse(route.url.as_str()).ok()?;
@@ -212,43 +208,81 @@ fn conventional_url(route: &NpmProxyRoute, request: &TarballRequest) -> Option<U
     Some(url)
 }
 
-/// Upstream URLs to try for a tarball, most trustworthy first:
+/// The URL prefixes a proxy repository may fetch from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ProxyScope {
+    /// The configured routes.
+    pub routes: UrlScope,
+    /// Routes plus `trusted_tarball_origins`.
+    pub all: UrlScope,
+}
+
+impl ProxyScope {
+    pub(super) fn new(routes: &[NpmProxyRoute], trusted: &[ProxyURL]) -> Self {
+        let parse = |url: &ProxyURL| Url::parse(url.as_str()).ok();
+        let route_urls: Vec<Url> = routes
+            .iter()
+            .filter_map(|route| parse(&route.url))
+            .collect();
+        let all = route_urls
+            .iter()
+            .cloned()
+            .chain(trusted.iter().filter_map(parse));
+        Self {
+            all: UrlScope::new(all),
+            routes: UrlScope::new(route_urls),
+        }
+    }
+}
+
+/// An upstream tarball location and how far its redirects may go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TarballCandidate {
+    pub url: Url,
+    pub outside_scope: OutOfScope,
+}
+
+/// Upstream URLs to try for a tarball, most trustworthy first.
 ///
-/// 1. The packument's `dist.tarball` when it is on a configured route's own
-///    origin (covers path prefixes such as `javascript-upstream/`).
-/// 2. The conventional `<route>/<name>/-/<file>` URL on every route. This
-///    keeps traffic on the configured route when the packument advertises
-///    another host, which matters when the route is a gateway that adds
-///    upstream credentials.
-/// 3. The packument's `dist.tarball` on a foreign origin (a CDN).
+/// Where the proxy fetches from is decided by the repository's configuration,
+/// not by upstream metadata. The packument's `dist.tarball` (`declared`) is
+/// only a hint, and it is used only when it lies inside the repository scope:
 ///
-/// Every candidate is still subject to the egress policy when it is fetched.
+/// 1. `declared`, when it is under a configured route.
+/// 2. The conventional `<route>/<name>/-/<file>` URL on every route.
+/// 3. `declared`, when it is under a `trusted_tarball_origins` prefix.
+///
+/// A declared URL anywhere else is dropped: it is never fetched or cached,
+/// however the instance-wide egress policy would judge it.
+///
+/// Redirects answered by a route (1 and 2) may leave the scope, but only to a
+/// public destination ([`OutOfScope::PublicOnly`]): the operator chose the
+/// route, and registries commonly redirect downloads to public object storage.
+/// A fetch that starts from metadata (3) must stay inside the scope on every
+/// hop ([`OutOfScope::Refuse`]).
 pub(super) fn upstream_tarball_candidates(
     routes: &[NpmProxyRoute],
+    scope: &ProxyScope,
     request: &TarballRequest,
     declared: Option<&Url>,
-) -> Vec<Url> {
-    let declared = declared.filter(|url| matches!(url.scheme(), "http" | "https"));
-    let on_route_origin = declared.is_some_and(|declared| {
-        routes.iter().any(|route| {
-            Url::parse(route.url.as_str()).is_ok_and(|route| same_origin(&route, declared))
-        })
-    });
-    let mut candidates: Vec<Url> = Vec::new();
-    let mut push = |url: Url| {
-        if !candidates.contains(&url) {
-            candidates.push(url);
+) -> Vec<TarballCandidate> {
+    let mut candidates: Vec<TarballCandidate> = Vec::new();
+    let mut push = |url: Url, outside_scope: OutOfScope| {
+        if !candidates.iter().any(|candidate| candidate.url == url) {
+            candidates.push(TarballCandidate { url, outside_scope });
         }
     };
-    if on_route_origin {
-        declared.cloned().into_iter().for_each(&mut push);
+    let on_route = declared.filter(|url| scope.routes.contains(url));
+    if let Some(declared) = on_route {
+        push(declared.clone(), OutOfScope::PublicOnly);
     }
-    routes
-        .iter()
-        .filter_map(|route| conventional_url(route, request))
-        .for_each(&mut push);
-    if !on_route_origin {
-        declared.cloned().into_iter().for_each(&mut push);
+    for route in routes {
+        if let Some(url) = conventional_url(route, request) {
+            push(url, OutOfScope::PublicOnly);
+        }
+    }
+    if let Some(declared) = declared.filter(|url| on_route.is_none() && scope.all.contains(url)) {
+        push(declared.clone(), OutOfScope::Refuse);
     }
     candidates
 }

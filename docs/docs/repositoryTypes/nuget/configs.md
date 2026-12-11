@@ -31,6 +31,18 @@ has one, so they list the same versions as the flat container. The first
 `RegistrationsBaseUrl` is used when there is no SemVer 2.0 hive, and as a
 fallback for a document the SemVer 2.0 hive does not have.
 
+The service index is upstream metadata, and the resources it lists
+(registrations, flat container, catalog) may live on other hosts, as they do
+on nuget.org. Requests to the scheme, host and port of `upstream_url` follow
+the instance [egress policy](/sysAdmin/#security-sensitive-configuration),
+including its `allowed_hosts` and `allowed_cidrs` exceptions. A resource, or a
+redirect, on any other host is only fetched when that host is public: the
+private-destination exceptions do not apply outside the upstream origin, so
+upstream metadata cannot point the proxy at an internal service. An upstream
+feed on a private network must therefore serve its resources from the same
+origin as its service index. Redirects are followed one hop at a time, at most
+5 per request.
+
 URLs inside registration documents are rewritten to point at the proxy, with
 one exception: `catalogEntry.@id` keeps the upstream catalog URL. It is an
 identifier that NuGet clients do not download, and the proxy does not serve the

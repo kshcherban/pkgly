@@ -894,6 +894,9 @@ async fn fake_npm_upstream() -> FakeNpmUpstream {
     });
     let objects_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let objects_address = objects_listener.local_addr().unwrap();
+    // Stands in for public object storage (R2, S3): outside the repository
+    // scope, reachable because it is a public destination.
+    crate::utils::egress::test_public::mark(objects_address);
     tokio::spawn(async move {
         let _ = axum::serve(objects_listener, objects).await;
     });
@@ -938,6 +941,16 @@ async fn fake_npm_upstream() -> FakeNpmUpstream {
         )
         .route(
             "/javascript-upstream/vite/-/{file}",
+            get(move |Path(file): Path<String>| redirect(file)),
+        )
+        // The conventional location on the route, which is what the proxy
+        // requests: the declared `javascript-upstream/` URL is outside it.
+        .route(
+            "/javascript/vite/-/{file}",
+            get(move |Path(file): Path<String>| redirect(file)),
+        )
+        .route(
+            "/javascript/@aws-sdk/client-s3/-/{file}",
             get(move |Path(file): Path<String>| redirect(file)),
         )
         .route(
@@ -1102,5 +1115,291 @@ async fn npm_proxy_serves_standard_tarball_urls_for_prefixed_redirecting_upstrea
             .unwrap()
             .iter()
             .all(|query| query == "X-Amz-Signature=presigned-secret")
+    );
+}
+
+/// A trailing slash used to turn the request into a "directory" that was
+/// passed straight to the upstream, skipping the release age policy.
+#[tokio::test]
+async fn npm_proxy_enforces_release_age_on_trailing_slash_paths() {
+    use std::sync::atomic::Ordering;
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let upstream = fake_npm_upstream().await;
+    let site = npm_site_with_proxy_config(
+        &db,
+        root.path(),
+        json!({
+            "routes": [{ "url": format!("http://{}/javascript", upstream.registry) }],
+            "minimum_release_age_hours": 72
+        }),
+    )
+    .await;
+
+    // Too new: refused for both path forms and both methods, and the bytes
+    // are never requested from object storage.
+    for method in [Method::GET, Method::HEAD] {
+        for path in [
+            "vite/-/vite-9.0.0.tgz/",
+            "vite/-/vite-9.0.0.tgz",
+            "vite/-/vite-9.0.0.tgz//",
+            "javascript-upstream/vite/-/vite-9.0.0.tgz/",
+            "@aws-sdk/client-s3/-/client-s3-9.0.0.tgz/",
+            "vite/9.0.0/",
+        ] {
+            let (status, body) = proxy_get(&site, method.clone(), path).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+            if method == Method::GET {
+                assert!(body.contains("@9.0.0 is not available"), "{path}: {body}");
+            }
+        }
+    }
+    assert_eq!(upstream.object_hits.load(Ordering::SeqCst), 0);
+
+    // Old enough: served for both path forms and both methods.
+    for method in [Method::HEAD, Method::GET] {
+        for path in ["vite/-/vite-8.4.1.tgz/", "vite/-/vite-8.4.1.tgz"] {
+            let (status, body) = proxy_get(&site, method.clone(), path).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}");
+            if method == Method::GET {
+                assert_eq!(body, FAKE_TARBALL, "{path}");
+            }
+        }
+    }
+
+    // Metadata with a trailing slash is filtered like the canonical path.
+    for path in ["vite/", "vite"] {
+        let (status, body) = proxy_get(&site, Method::GET, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let packument: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(packument["versions"].get("8.4.1").is_some(), "{path}");
+        assert!(packument["versions"].get("9.0.0").is_none(), "{path}");
+    }
+    let (status, _) = proxy_get(&site, Method::GET, "vite/8.4.1/").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Upstream for the repository scope tests. All servers are on loopback,
+/// which the test egress policy allows instance-wide, like an internal service
+/// that an operator allowed for a different integration.
+struct ScopeUpstream {
+    registry: std::net::SocketAddr,
+    cdn: std::net::SocketAddr,
+    /// Requests that reached the internal service or a non-trusted CDN path.
+    forbidden_hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn scope_upstream() -> ScopeUpstream {
+    use axum::{Router, response::IntoResponse};
+    use std::sync::{Arc, Mutex};
+
+    async fn bind() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+    fn serve(listener: tokio::net::TcpListener, app: Router) {
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+    }
+    let redirect = |location: String| {
+        (StatusCode::FOUND, [(http::header::LOCATION, location)]).into_response()
+    };
+    let forbidden_hits = Arc::new(Mutex::new(Vec::new()));
+
+    // An internal service: must never be contacted by this repository.
+    let (internal_listener, internal) = bind().await;
+    let hits = Arc::clone(&forbidden_hits);
+    serve(
+        internal_listener,
+        Router::new().fallback(move |uri: http::Uri| {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.lock().unwrap().push(format!("internal{}", uri.path()));
+                FAKE_TARBALL
+            }
+        }),
+    );
+
+    // A CDN whose `/blobs/` prefix the repository trusts.
+    let (cdn_listener, cdn) = bind().await;
+    let hits = Arc::clone(&forbidden_hits);
+    serve(
+        cdn_listener,
+        Router::new().fallback(move |uri: http::Uri| {
+            let hits = Arc::clone(&hits);
+            async move {
+                match uri.path() {
+                    "/blobs/cdnpkg-1.0.0.tgz" => FAKE_TARBALL.into_response(),
+                    "/blobs/bounce-1.0.0.tgz" => {
+                        redirect(format!("http://{internal}/secret/bounce-1.0.0.tgz"))
+                    }
+                    path => {
+                        hits.lock().unwrap().push(format!("cdn{path}"));
+                        FAKE_TARBALL.into_response()
+                    }
+                }
+            }
+        }),
+    );
+
+    let (registry_listener, registry) = bind().await;
+    let packument = |name: &str, tarball: String| {
+        json!({
+            "name": name,
+            "time": { "1.0.0": "2020-01-01T00:00:00.000Z" },
+            "versions": { "1.0.0": { "name": name, "version": "1.0.0", "dist": { "tarball": tarball } } }
+        })
+    };
+    let documents: std::collections::HashMap<String, serde_json::Value> = [
+        // Metadata points straight at the internal service.
+        ("evil", format!("http://{internal}/secret/evil-1.0.0.tgz")),
+        // Metadata points at the trusted CDN prefix.
+        ("cdnpkg", format!("http://{cdn}/blobs/cdnpkg-1.0.0.tgz")),
+        // Trusted CDN host, path outside the trusted prefix.
+        ("outside", format!("http://{cdn}/private/outside-1.0.0.tgz")),
+        // Trusted CDN URL that redirects to the internal service.
+        ("bounce", format!("http://{cdn}/blobs/bounce-1.0.0.tgz")),
+        // Served by the route itself, which redirects to the internal service.
+        (
+            "routebounce",
+            format!("http://{registry}/npm/routebounce/-/routebounce-1.0.0.tgz"),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, tarball)| (format!("/npm/{name}"), packument(name, tarball)))
+    .collect();
+    serve(
+        registry_listener,
+        Router::new().fallback(move |uri: http::Uri| {
+            let document = documents.get(uri.path()).cloned();
+            async move {
+                match (document, uri.path()) {
+                    (Some(document), _) => axum::Json(document).into_response(),
+                    (None, "/npm/routebounce/-/routebounce-1.0.0.tgz") => {
+                        redirect(format!("http://{internal}/secret/routebounce-1.0.0.tgz"))
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    ScopeUpstream {
+        registry,
+        cdn,
+        forbidden_hits,
+    }
+}
+
+fn files_named(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().contains(needle) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn npm_proxy_only_fetches_tarballs_inside_the_repository_scope() {
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let upstream = scope_upstream().await;
+    let site = npm_site_with_proxy_config(
+        &db,
+        root.path(),
+        json!({
+            "routes": [{ "url": format!("http://{}/npm", upstream.registry) }],
+            "trusted_tarball_origins": [format!("http://{}/blobs/", upstream.cdn)]
+        }),
+    )
+    .await;
+
+    // An explicitly trusted origin and path prefix works.
+    let (status, body) = proxy_get(&site, Method::GET, "cdnpkg/-/cdnpkg-1.0.0.tgz").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, FAKE_TARBALL);
+
+    // Everything else is refused, for GET and HEAD, and stays refused.
+    for _ in 0..2 {
+        for method in [Method::GET, Method::HEAD] {
+            for package in ["evil", "outside", "bounce", "routebounce"] {
+                let path = format!("{package}/-/{package}-1.0.0.tgz");
+                let (status, body) = proxy_get(&site, method.clone(), &path).await;
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
+    }
+
+    // The forbidden destinations were never contacted and nothing was cached.
+    let hits = upstream.forbidden_hits.lock().unwrap().clone();
+    assert!(hits.is_empty(), "{hits:?}");
+    for package in ["evil", "outside", "bounce", "routebounce"] {
+        let cached = files_named(root.path(), &format!("{package}-1.0.0.tgz"));
+        assert!(cached.is_empty(), "{cached:?}");
+    }
+    let cached = files_named(root.path(), "cdnpkg-1.0.0.tgz");
+    assert!(
+        cached
+            .iter()
+            .any(|path| path.ends_with("packages/cdnpkg/cdnpkg-1.0.0.tgz")),
+        "{cached:?}"
+    );
+}
+
+#[test]
+fn npm_proxy_config_trusted_tarball_origins_are_optional() {
+    use crate::repository::npm::NPMRegistryConfig;
+    let legacy: NPMRegistryConfig = serde_json::from_value(json!({
+        "type": "Proxy",
+        "config": { "routes": [{ "url": "https://registry.npmjs.org" }] }
+    }))
+    .unwrap();
+    let NPMRegistryConfig::Proxy(legacy) = legacy else {
+        panic!("expected proxy config");
+    };
+    assert!(legacy.trusted_tarball_origins.is_empty());
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("trusted_tarball_origins")
+            .is_none(),
+        "an empty list is not written back"
+    );
+
+    let config: NPMRegistryConfig = serde_json::from_value(json!({
+        "type": "Proxy",
+        "config": {
+            "routes": [{ "url": "https://registry.example.com/npm" }],
+            "trusted_tarball_origins": ["https://cdn.example.com/blobs/"]
+        }
+    }))
+    .unwrap();
+    let NPMRegistryConfig::Proxy(config) = config else {
+        panic!("expected proxy config");
+    };
+    assert_eq!(
+        config.trusted_tarball_origins[0].as_str(),
+        "https://cdn.example.com/blobs"
     );
 }

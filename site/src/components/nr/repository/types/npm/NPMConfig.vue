@@ -41,6 +41,16 @@
         @click="addRoute">
         Add Route
       </v-btn>
+      <TextInput
+        id="trusted-tarball-origins"
+        v-model="trustedOriginsString"
+        placeholder="https://cdn.example.com/npm/"
+      >Trusted tarball origins (comma separated URL prefixes)</TextInput>
+      <p class="trusted-origins-help">
+        Tarballs are only fetched from the routes above. List a URL prefix here when the upstream
+        metadata points tarballs at another host, or when a route redirects downloads to a host on
+        a private network.
+      </p>
       <ReleaseAgeSettings v-if="value.type === 'Proxy'" v-model="value.config" />
       <ProxyCacheNotice class="mt-2" />
     </div>
@@ -171,6 +181,25 @@ const proxyRoutes = computed(() => {
     return [] as ReturnType<typeof defaultProxy>["routes"];
   }
   return value.value.config.routes;
+});
+// The config is often a plain object loaded from the API, so writes to it are
+// not reactive. Keep the typed text in a local ref and write through.
+const trustedOriginsString = ref("");
+watch(
+  () => (value.value?.type === "Proxy" ? value.value.config : undefined),
+  (config) => {
+    trustedOriginsString.value = (config?.trusted_tarball_origins ?? []).join(", ");
+  },
+  { immediate: true },
+);
+watch(trustedOriginsString, (val) => {
+  if (value.value?.type !== "Proxy") {
+    return;
+  }
+  value.value.config.trusted_tarball_origins = val
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 });
 const repositoryStore = useRepositoryStore();
 const repositories = ref<RepositoryWithStorageName[]>([]);
@@ -426,6 +455,11 @@ function makeVirtualConfig(config?: import("./npm").NpmVirtualConfigType): impor
 }
 .full-width {
   width: 100%;
+}
+.trusted-origins-help {
+  margin: 0;
+  font-size: 0.85rem;
+  opacity: 0.75;
 }
 .proxy-routes {
   display: flex;
