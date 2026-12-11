@@ -1,6 +1,6 @@
 {
   "name": "pkgly.dev",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Pkgly Home Page",
   "main": "index.js",
   "type": "module",
