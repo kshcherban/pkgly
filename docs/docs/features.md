@@ -31,6 +31,7 @@ without guesswork.
 | Package Webhooks | Yes | Admin-managed outbound webhooks for `package.published` and `package.deleted`, backed by a durable retry queue and write-only custom headers. |
 | S3 Disk Cache | Yes | Configurable on-disk LRU cache keeps hot artifacts locally; knobs for path, byte cap, and entry cap are exposed in the Admin UI. |
 | Package Retention | Yes | Disabled-by-default per-repository cleanup for hosted and proxy repositories, using the package catalog and the same deletion path as manual package deletes ([docs](./sysAdmin/retention.md)). |
+| Minimum Release Age | Yes | Optional per-repository cooldown on npm and NuGet proxies that hides upstream versions newer than a configured number of hours ([docs](./knowledge/minimum-release-age.md)). |
 
 ## Web Console
 

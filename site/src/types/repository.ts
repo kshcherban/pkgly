@@ -29,6 +29,12 @@ import NPMConfig from "@/components/nr/repository/types/npm/NPMConfig.vue";
 import type { RepositoryActionsType } from "./user";
 export { createRepositoryRoute } from "./repositoryRoute";
 
+/** Minimum release age policy fields shared by proxy repository configs. */
+export interface ProxyReleaseAgeConfig {
+  minimum_release_age_hours?: number;
+  release_age_exclusions?: string[];
+}
+
 export interface RepositoryTypeDescription {
   type_name: string;
   name: string;

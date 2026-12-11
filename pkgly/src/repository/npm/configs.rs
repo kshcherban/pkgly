@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{npm_virtual::NpmVirtualConfig, validate_virtual_config};
+use crate::repository::proxy::release_age::ReleaseAgeConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(tag = "type", content = "config")]
@@ -21,6 +22,15 @@ pub enum NPMRegistryConfig {
 pub struct NpmProxyConfig {
     #[serde(default)]
     pub routes: Vec<NpmProxyRoute>,
+    /// Extra URL prefixes (origin plus path prefix) this repository may fetch
+    /// tarballs from, besides its routes. Needed when upstream metadata points
+    /// tarballs at another host (a CDN), or when a route redirects downloads
+    /// to a host that is only reachable through a private egress exception.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_tarball_origins: Vec<ProxyURL>,
+    /// Minimum release age policy for upstream versions.
+    #[serde(flatten)]
+    pub release_age: ReleaseAgeConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +69,13 @@ impl RepositoryConfigType for NPMRegistryConfigType {
             .map_err(|_| {
                 RepositoryConfigError::InvalidConfig("Proxy route URL is blocked by egress policy")
             })?;
+            crate::utils::egress::validate_proxy_urls(&proxy_cfg.trusted_tarball_origins).map_err(
+                |_| {
+                    RepositoryConfigError::InvalidConfig(
+                        "Trusted tarball origin is blocked by egress policy",
+                    )
+                },
+            )?;
         }
         Ok(())
     }

@@ -47,6 +47,10 @@ The policy rejects loopback, private, link-local, multicast, and metadata addres
 
 Blocked destinations are enforced for the initial request as well as every redirect hop. Webhook deliveries that are blocked at runtime are marked as failed without retries.
 
+Upstream registries often answer artifact downloads with a redirect to object storage, for example a presigned Cloudflare R2 or S3 URL. Pkgly follows at most 5 redirects per request and applies the policy above to each hop. A redirect target on a public hostname needs no configuration. A redirect target that resolves to a private address is refused unless its exact hostname is in `allowed_hosts` or its address is in `allowed_cidrs`; the download then fails (an npm proxy answers `404`) and the log records a `blocked by egress policy` warning. `Authorization` and `Cookie` headers are not forwarded to a redirect target on a different host or port. Redirect targets are never cached, stored in the package catalog, or written to logs; only the originally requested upstream URL is.
+
+`allowed_hosts` and `allowed_cidrs` are shared by the whole instance, so npm and NuGet proxy repositories apply them only inside their own scope: the configured npm routes and `trusted_tarball_origins`, or the origin of the NuGet `upstream_url`. A URL taken from upstream metadata, or a redirect, that leaves that scope is followed only to a public destination, and never to a private one even if it is listed here. See [npm proxy tarball sources](/repositoryTypes/npm/configs#where-tarballs-are-fetched-from) and [NuGet proxy](/repositoryTypes/nuget/configs#proxy).
+
 ## Email
 
 Outbound email (e.g. password reset) uses the `[email]` section:

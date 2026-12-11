@@ -587,3 +587,4 @@ async fn anonymous_docker_tokens_preserve_anonymous_identity_and_revoke_access()
 }
 
 mod npm;
+mod nuget;

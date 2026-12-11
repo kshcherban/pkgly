@@ -1,5 +1,5 @@
 import { NpmIcon } from "vue3-simple-icons";
-import type { FrontendRepositoryType } from "@/types/repository";
+import type { FrontendRepositoryType, ProxyReleaseAgeConfig } from "@/types/repository";
 import NPMProjectHelper from "./NPMProjectHelper.vue";
 
 export interface NpmProxyRoute {
@@ -7,8 +7,10 @@ export interface NpmProxyRoute {
   name?: string;
 }
 
-export interface NpmProxyConfigType {
+export interface NpmProxyConfigType extends ProxyReleaseAgeConfig {
   routes: NpmProxyRoute[];
+  /** Extra URL prefixes (origin plus path) tarballs may be fetched from. */
+  trusted_tarball_origins?: string[];
 }
 
 export interface NpmVirtualMemberConfig {
@@ -46,6 +48,9 @@ export function defaultProxy(): NpmProxyConfigType {
         name: "npmjs",
       },
     ],
+    trusted_tarball_origins: [],
+    minimum_release_age_hours: 0,
+    release_age_exclusions: [],
   };
 }
 

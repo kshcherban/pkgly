@@ -627,8 +627,14 @@ pub async fn upsert_proxy_metadata(
         version_page: None,
         extra: version_data,
     };
-    new_version.insert(&site.database).await?;
-    Ok(())
+    match new_version.insert(&site.database).await {
+        Ok(_) => Ok(()),
+        // The cache path is already cataloged (a concurrent request, or a
+        // package whose nuspec version differs from the requested one). The
+        // download itself succeeded, so this is not an error.
+        Err(error) if crate::repository::proxy_indexing::is_unique_violation(&error) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn version_data_from_package(package: &ParsedNugetPackage) -> Result<VersionData, NugetError> {

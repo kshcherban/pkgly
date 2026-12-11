@@ -193,7 +193,7 @@ async fn metadata_tarball_urls_rewritten_to_proxy_base() {
     };
 
     let path = StoragePath::from("@scope/pkg");
-    let response = super::rewrite_metadata_tarballs(&parts, &path, file)
+    let response = super::render_metadata(&parts, &path, file, None)
         .await
         .expect("rewrite works")
         .expect("metadata response");
@@ -244,7 +244,7 @@ async fn metadata_tarball_urls_rewritten_for_yarn_escaped_scoped_request() {
     };
 
     let path = StoragePath::from("@scope/pkg");
-    let response = super::rewrite_metadata_tarballs(&parts, &path, file)
+    let response = super::render_metadata(&parts, &path, file, None)
         .await
         .expect("rewrite works")
         .expect("metadata response");
@@ -292,11 +292,18 @@ async fn serve_cached_response_rewrites_metadata_tarballs() {
         .unwrap()
         .into_parts();
 
-    let response =
-        super::serve_cached_response(&parts, &storage, repository_id, &path, &cache_path, true)
-            .await
-            .expect("rewrite succeeds")
-            .expect("response exists");
+    let response = super::serve_cached_response(
+        &parts,
+        &storage,
+        repository_id,
+        &path,
+        &cache_path,
+        true,
+        None,
+    )
+    .await
+    .expect("rewrite succeeds")
+    .expect("response exists");
 
     let RepoResponse::Other(resp) = response else {
         panic!("expected Other response");
@@ -345,11 +352,18 @@ async fn serve_cached_response_falls_back_to_legacy_metadata_cache() {
         .unwrap()
         .into_parts();
 
-    let response =
-        super::serve_cached_response(&parts, &storage, repository_id, &path, &cache_path, true)
-            .await
-            .expect("cache lookup succeeds")
-            .expect("legacy cache response exists");
+    let response = super::serve_cached_response(
+        &parts,
+        &storage,
+        repository_id,
+        &path,
+        &cache_path,
+        true,
+        None,
+    )
+    .await
+    .expect("cache lookup succeeds")
+    .expect("legacy cache response exists");
 
     let RepoResponse::Other(response) = response else {
         panic!("expected rewritten metadata response");
@@ -413,10 +427,17 @@ async fn serve_cached_response_ignores_a_directory_at_cache_path() {
         .unwrap()
         .into_parts();
 
-    let response =
-        super::serve_cached_response(&parts, &storage, repository_id, &path, &cache_path, true)
-            .await
-            .expect("cache lookup succeeds");
+    let response = super::serve_cached_response(
+        &parts,
+        &storage,
+        repository_id,
+        &path,
+        &cache_path,
+        true,
+        None,
+    )
+    .await
+    .expect("cache lookup succeeds");
 
     assert!(response.is_none());
 }
@@ -493,7 +514,7 @@ async fn metadata_tarballs_preserve_https_behind_a_reverse_proxy() {
             Bytes::from_static(body.as_bytes()),
         )),
     };
-    let response = super::rewrite_metadata_tarballs(&parts, &StoragePath::from("demo"), file)
+    let response = super::render_metadata(&parts, &StoragePath::from("demo"), file, None)
         .await
         .unwrap()
         .unwrap();
@@ -556,10 +577,11 @@ async fn exact_version_metadata_rewrites_its_tarball_url() {
             Bytes::from_static(body),
         )),
     };
-    let response = super::rewrite_metadata_tarballs(
+    let response = super::render_metadata(
         &parts,
         &StoragePath::from("@scope/pkg/1.2.3-rc.1+Build.7"),
         file,
+        None,
     )
     .await
     .unwrap()
@@ -611,4 +633,196 @@ async fn metadata_cache_upgrade_reads_previous_namespace_without_upstream() {
         .is_none(),
         "an older package cache file must not block a version cache miss"
     );
+}
+
+fn test_release_age_policy() -> ReleaseAgePolicy {
+    ReleaseAgePolicy::from_config(&crate::repository::proxy::release_age::ReleaseAgeConfig {
+        minimum_release_age_hours: 72,
+        release_age_exclusions: Vec::new(),
+    })
+    .expect("policy enabled")
+}
+
+#[tokio::test]
+async fn serve_cached_response_hides_versions_newer_than_release_age() {
+    let repository_id = Uuid::new_v4();
+    let storage = test_storage().await;
+    let path = StoragePath::from("demo");
+    let cache_path = metadata_cache_path_for_npm_proxy(&path);
+    let fresh = Utc::now().to_rfc3339();
+    let metadata = serde_json::json!({
+        "name": "demo",
+        "dist-tags": { "latest": "2.0.0" },
+        "versions": {
+            "1.0.0": { "dist": { "tarball": "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz" } },
+            "2.0.0": { "dist": { "tarball": "https://registry.npmjs.org/demo/-/demo-2.0.0.tgz" } }
+        },
+        "time": { "1.0.0": "2020-01-01T00:00:00.000Z", "2.0.0": fresh }
+    });
+    storage
+        .save_file(
+            repository_id,
+            FileContent::Bytes(Bytes::from(serde_json::to_vec(&metadata).unwrap())),
+            &cache_path,
+        )
+        .await
+        .expect("write metadata");
+
+    // No Host header: the policy must still apply even though URLs are not rewritten.
+    let (parts, _) = Request::builder()
+        .uri("/demo")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let policy = test_release_age_policy();
+    let response = super::serve_cached_response(
+        &parts,
+        &storage,
+        repository_id,
+        &path,
+        &cache_path,
+        true,
+        Some(&policy),
+    )
+    .await
+    .expect("render succeeds")
+    .expect("response exists");
+
+    let RepoResponse::Other(resp) = response else {
+        panic!("expected Other response");
+    };
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let filtered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(filtered["versions"].get("2.0.0").is_none());
+    assert!(filtered["versions"].get("1.0.0").is_some());
+    assert_eq!(filtered["dist-tags"]["latest"], "1.0.0");
+}
+
+#[test]
+fn proxy_config_release_age_fields_are_optional_and_flat() {
+    let legacy: super::NpmProxyConfig = serde_json::from_value(serde_json::json!({
+        "routes": [{ "url": "https://registry.npmjs.org" }]
+    }))
+    .unwrap();
+    assert_eq!(legacy.release_age.minimum_release_age_hours, 0);
+
+    let config: super::NpmProxyConfig = serde_json::from_value(serde_json::json!({
+        "routes": [],
+        "minimum_release_age_hours": 72,
+        "release_age_exclusions": ["@my-org/*"]
+    }))
+    .unwrap();
+    assert_eq!(config.release_age.minimum_release_age_hours, 72);
+    let round_trip = serde_json::to_value(&config).unwrap();
+    assert_eq!(round_trip["minimum_release_age_hours"], 72);
+}
+
+#[test]
+fn cache_path_ignores_upstream_path_prefixes_in_legacy_client_urls() {
+    for (path, expected) in [
+        (
+            "javascript/eslint/-/eslint-8.57.0.tgz",
+            "packages/eslint/eslint-8.57.0.tgz",
+        ),
+        (
+            "javascript-upstream/vite/-/vite-8.4.1.tgz",
+            "packages/vite/vite-8.4.1.tgz",
+        ),
+        (
+            "javascript-upstream/@aws-sdk/client-s3/-/client-s3-3.700.0.tgz",
+            "packages/@aws-sdk/client-s3/client-s3-3.700.0.tgz",
+        ),
+    ] {
+        let cache = cache_path_for_npm_proxy(&StoragePath::from(path)).expect("cache path");
+        assert_eq!(cache.to_string(), expected, "{path}");
+        let key = npm_proxy_key_from_cache_path(&cache).expect("catalog key");
+        assert!(!key.package_key.starts_with("javascript"), "{path}");
+    }
+}
+
+#[test]
+fn cache_path_keeps_canonical_package_paths() {
+    let path = StoragePath::from("packages/@scope/package/package-1.2.3.tgz");
+    assert_eq!(cache_path_for_npm_proxy(&path), Some(path));
+}
+
+/// A packument and the tarballs it lists must be cataloged under the same
+/// package key and cache path. When they disagreed (the tarball URL carried an
+/// upstream path prefix), the first download of every version collided on the
+/// `(repository_id, LOWER(path))` unique index and answered 500.
+#[tokio::test]
+async fn metadata_and_tarball_indexing_agree_for_prefixed_upstream_tarballs() {
+    let metadata = br#"{
+        "name": "vite",
+        "versions": {
+            "8.4.0": { "version": "8.4.0", "dist": {
+                "tarball": "https://libraries.cgr.dev/javascript/vite/-/vite-8.4.0.tgz" } },
+            "8.4.1": { "version": "8.4.1", "dist": {
+                "tarball": "https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz" } }
+        }
+    }"#;
+    let indexer = RecordingIndexer::default();
+    super::record_npm_metadata_cache_hit(&indexer, metadata)
+        .await
+        .expect("metadata indexed");
+
+    for request in [
+        "vite/-/vite-8.4.0.tgz",
+        "vite/-/vite-8.4.1.tgz",
+        "javascript-upstream/vite/-/vite-8.4.1.tgz",
+    ] {
+        let cache_path = cache_path_for_npm_proxy(&StoragePath::from(request)).expect("cache path");
+        super::record_npm_proxy_cache_hit(&indexer, &cache_path, 10, None)
+            .await
+            .expect("tarball indexed");
+    }
+
+    let recorded = indexer.recorded().await;
+    assert_eq!(recorded.len(), 5);
+    for meta in &recorded {
+        let version = meta.version.as_deref().expect("version");
+        assert_eq!(meta.package_key, "vite");
+        assert_eq!(meta.cache_path, format!("packages/vite/vite-{version}.tgz"));
+    }
+}
+
+#[tokio::test]
+async fn packument_tarballs_are_rewritten_to_standard_client_urls() {
+    let (parts, _) = Request::builder()
+        .uri("https://pkgly.test/repositories/main-s3/npm-proxy/vite")
+        .header(http::header::HOST, "pkgly.test")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let body = br#"{
+        "name": "vite",
+        "versions": {
+            "8.4.0": { "name": "vite", "dist": {
+                "tarball": "https://libraries.cgr.dev/javascript/vite/-/vite-8.4.0.tgz" } },
+            "8.4.1": { "dist": {
+                "tarball": "https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz" } }
+        }
+    }"#;
+    let root = tempdir().unwrap();
+    let file_path = root.path().join("packument.json");
+    std::fs::write(&file_path, body).unwrap();
+    let file = StorageFile::File {
+        meta: nr_storage::StorageFileMeta::read_from_file(&file_path).unwrap(),
+        content: nr_storage::StorageFileReader::Bytes(nr_storage::FileContentBytes::Bytes(
+            Bytes::from_static(body),
+        )),
+    };
+    let response = super::render_metadata(&parts, &StoragePath::from("vite"), file, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_response_default();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let rewritten: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for version in ["8.4.0", "8.4.1"] {
+        assert_eq!(
+            rewritten["versions"][version]["dist"]["tarball"],
+            format!("https://pkgly.test/repositories/main-s3/npm-proxy/vite/-/vite-{version}.tgz")
+        );
+    }
 }

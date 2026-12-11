@@ -85,3 +85,31 @@ async fn create_new_nuget_virtual_accepts_valid_config_shape() {
     let repository = result.expect("virtual repository to be created");
     assert_eq!(repository.repository_type, "nuget");
 }
+
+#[test]
+fn nuget_proxy_config_release_age_fields_are_optional_and_flat() {
+    let legacy: NugetRepositoryConfig = serde_json::from_value(json!({
+        "type": "Proxy",
+        "config": { "upstream_url": "https://api.nuget.org/v3/index.json" }
+    }))
+    .unwrap();
+    let NugetRepositoryConfig::Proxy(legacy) = legacy else {
+        panic!("expected proxy config");
+    };
+    assert_eq!(legacy.release_age.minimum_release_age_hours, 0);
+
+    let config: NugetRepositoryConfig = serde_json::from_value(json!({
+        "type": "Proxy",
+        "config": {
+            "upstream_url": "https://api.nuget.org/v3/index.json",
+            "minimum_release_age_hours": 168,
+            "release_age_exclusions": ["Contoso.*"]
+        }
+    }))
+    .unwrap();
+    let NugetRepositoryConfig::Proxy(config) = config else {
+        panic!("expected proxy config");
+    };
+    assert_eq!(config.release_age.minimum_release_age_hours, 168);
+    assert_eq!(config.release_age.release_age_exclusions, vec!["Contoso.*"]);
+}

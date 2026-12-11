@@ -1,7 +1,7 @@
 import { DotNetIcon, NuGetIcon } from "vue3-simple-icons";
-import type { FrontendRepositoryType } from "@/types/repository";
+import type { FrontendRepositoryType, ProxyReleaseAgeConfig } from "@/types/repository";
 
-export interface NugetProxyConfigType {
+export interface NugetProxyConfigType extends ProxyReleaseAgeConfig {
   upstream_url: string;
 }
 
@@ -35,6 +35,8 @@ export type NugetConfigType =
 export function defaultProxy(): NugetProxyConfigType {
   return {
     upstream_url: "https://api.nuget.org/v3/index.json",
+    minimum_release_age_hours: 0,
+    release_age_exclusions: [],
   };
 }
 

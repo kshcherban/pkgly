@@ -48,6 +48,8 @@ pub enum NugetError {
     InvalidPackage(String),
     #[error("Unsupported NuGet path: {0}")]
     UnsupportedPath(String),
+    #[error("NuGet upstream error: {0}")]
+    Upstream(String),
     #[error("{0}")]
     Other(Box<dyn crate::utils::IntoErrorResponse>),
 }
@@ -61,6 +63,10 @@ impl crate::utils::IntoErrorResponse for NugetError {
                     .body(message)
                     .into_response()
             }
+            NugetError::Upstream(message) => crate::utils::ResponseBuilder::default()
+                .status(http::StatusCode::BAD_GATEWAY)
+                .body(message)
+                .into_response(),
             NugetError::Other(inner) => inner.into_response_boxed(),
         }
     }
