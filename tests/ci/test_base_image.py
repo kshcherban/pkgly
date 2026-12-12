@@ -48,6 +48,25 @@ class BaseImageTest(unittest.TestCase):
         self.commit()
         self.assertEqual(self.image(self.base), "")
 
+    def test_ci_and_root_readme_reuse_exact_base(self):
+        for path in (".github/workflows/pr-checks.yml", "scripts/ci/base-image.sh", "README.md"):
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+        self.commit()
+        self.assertEqual(self.image(self.base), f"ghcr.io/example/pkgly:{self.base}")
+
+    def test_ci_changes_do_not_hide_build_inputs(self):
+        for path in ("site/README.md", "crates/core/src/lib.rs", "scripts/build.sh", "Cargo.lock"):
+            with self.subTest(path=path):
+                base = self.git("rev-parse", "HEAD")
+                (self.repo / "README.md").write_text(path)
+                target = self.repo / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+                self.commit()
+                self.assertEqual(self.image(base), "")
+
     def test_moving_build_input_into_docs_requires_build(self):
         (self.repo / "docs").mkdir()
         self.git("mv", "Dockerfile", "docs/example")

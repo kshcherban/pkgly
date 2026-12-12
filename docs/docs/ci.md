@@ -4,11 +4,28 @@ PR integration checks use read-only access to published images and run the full
 suite against the checked-out scripts and fixtures. Pushing another commit
 cancels the superseded checks for that PR.
 
+## Cargo tests
+
+Pushes to `main` that change Rust manifests, the lockfile, toolchain settings,
+Cargo configuration or the PR workflow warm the `workspace-tests` cache with
+`cargo test --workspace --no-run` on a cache miss. PRs can restore that cache
+and always run the full workspace tests. Caches saved by a PR are scoped to
+that PR. Both jobs disable incremental compilation and test debug information
+to reduce artifact size. Backtraces may have less source detail.
+
+The `v1-rust` cache prefix separates test and macOS CLI caches from older
+entries missing Cargo V2 fingerprints for packages with hyphenated names.
+
+To diagnose recompilation, rerun the Cargo job once after its first run saves
+the cache. Attempt 2 enables Cargo fingerprint logging. Check the cache restore
+step for a hit and the test step for stale files or missing fingerprints.
+
 ## Pkgly image
 
-For changes confined to `charts/`, `docs/`, and `tests/`, CI pulls the
+For changes confined to `charts/`, `docs/`, `tests/`, `.github/`, `scripts/ci/`
+and the root `README.md`, CI pulls the
 application image tagged with the exact PR base SHA and uses it as `pkgly:test`.
-These directories are outside the application's build inputs. Update the
+These paths are outside the application's build inputs. Update the
 allowlist in `scripts/ci/base-image.sh` if the Dockerfile starts consuming them.
 
 Any other changed path, unavailable base commit, or failed image pull falls
@@ -16,10 +33,20 @@ back to building the PR checkout. That build imports the upstream GHCR
 `buildcache-amd64` and uses the same `CARGO_INCREMENTAL=0` setting as main.
 Main exports the per-architecture caches. PRs only read them.
 
-The cargo-chef dependency layer is exported with `mode=max`. BuildKit's mutable
-cache mounts, including the final Rust compilation's target directories, are not
-persisted by this exporter. A cache hit on the dependency layer avoids rebuilding
-unchanged dependencies; it does not preserve all incremental compiler state.
+Main exports the cargo-chef dependency layer and the `rust-libs` stage with
+`mode=max`. Releases read the same per-architecture cache without overwriting it.
+The first main build populates the library cache. A cold build compiles it locally
+on the runner.
+
+The `rust-libs` stage builds the library targets from `crates/` before copying
+the release manifests, server source and frontend bundle. Its compiled artifacts
+and Cargo fingerprints seed the final build's target directories. Changes under
+`crates/` or to the dependency recipe invalidate this layer. Mutable Cargo
+registry and Git mounts remain local to the builder.
+
+Only `pkgly` and `pkgly-cli` follow the workspace release version. Maintain the
+versions of `nr-core`, `nr-storage`, `nr-api` and `nr-macros` in their own
+manifests and update their lockfile entries when changing those versions.
 
 ## Image publishing
 

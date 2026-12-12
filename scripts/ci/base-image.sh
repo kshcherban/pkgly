@@ -5,6 +5,8 @@ set -eu
 
 base=$1
 image=$2
-if git diff --quiet "$base" HEAD -- . ':(exclude)charts' ':(exclude)docs' ':(exclude)tests'; then
+if git diff --quiet "$base" HEAD -- . \
+    ':(exclude)charts' ':(exclude)docs' ':(exclude)tests' \
+    ':(exclude).github' ':(exclude)scripts/ci' ':(exclude)README.md'; then
     printf '%s:%s\n' "$image" "$base"
 fi
