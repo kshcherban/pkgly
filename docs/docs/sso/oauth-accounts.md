@@ -50,3 +50,23 @@ Configure grants in **Admin → System → Single Sign On → OAuth2 Providers**
 - Pkgly reads the token's `roles` and `groups` claims. For a Google token with neither, a verified email supplies the mapping value `group:<email>`. Workspace directory group membership requires a separate integration.
 - When a token maps to Pkgly roles, the callback synchronizes OAuth-owned permission flags. When it has no mapping, the callback checks the account's existing grants. With Casbin enabled, an account with neither receives `no_roles`.
 - Header-based SSO uses the same Casbin engine and applies its role claims under the local username. Deployments using both flows should account for both subject keys in their policy.
+
+### Group and role claim formats {#group-and-role-claim-formats}
+
+Providers disagree on how they encode `groups` and `roles`, so Pkgly reads both claims tolerantly.
+A claim in an unexpected shape never fails the login; at worst it contributes no roles.
+
+| Claim value | Result |
+| --- | --- |
+| Missing or `null` | No values. |
+| List of strings, `["a", "b"]` | The strings, trimmed. Empty and non-string elements (numbers, booleans, objects, `null`, nested lists) are dropped. Elements are never split on commas, so `"CN=ops,OU=teams"` stays one value. |
+| Single string, `"engineering-all"` | One value. |
+| String holding a JSON array, `"[\"a\",\"b\"]"` | Parsed as that array, then treated like a list. JumpCloud sends this for a constant attribute. |
+| Comma-separated string, `"a, b,c"` | Split on commas and trimmed. Whitespace is not a separator, so `"Engineering Team"` is one value. |
+| Empty or blank string, `""` | No values. |
+| Any other type (number, boolean, object) | Ignored with a warning in the server log. |
+
+A string that starts with `[` but is not valid JSON, such as `"[a,b"`, is split on commas like any other string.
+Pkgly merges `roles` and `groups`, removes duplicates, and then applies your group-to-role mappings.
+The log records the claim name and the kind of value that was ignored, never the value itself.
+

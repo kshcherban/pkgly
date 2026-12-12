@@ -116,6 +116,10 @@ export interface OAuth2ProviderSummary {
   client_secret_configured: boolean;
 }
 
+export interface OAuth2JumpCloudSummary extends OAuth2ProviderSummary {
+  token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post";
+}
+
 export interface OAuth2CasbinConfig {
   model: string;
   policy: string;
@@ -149,6 +153,7 @@ export interface OAuth2Configuration {
   auto_create_users: boolean;
   google?: OAuth2ProviderSummary | null;
   microsoft?: OAuth2ProviderSummary | null;
+  jumpcloud?: OAuth2JumpCloudSummary | null;
   generic_providers?: OAuth2GenericProvider[];
   casbin?: OAuth2CasbinConfig | null;
   group_role_mappings: OAuth2GroupRoleMapping[];

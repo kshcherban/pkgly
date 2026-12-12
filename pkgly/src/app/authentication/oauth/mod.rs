@@ -95,6 +95,13 @@ impl OAuth2Service {
         settings
             .validate_providers()
             .map_err(OAuth2ServiceError::ClientConstruction)?;
+        // The service works on the effective settings: the built-in JumpCloud provider is
+        // folded into the generic providers it is served by, under the ID `jumpcloud`.
+        let settings = OAuth2Settings {
+            generic_providers: settings.effective_generic_providers(),
+            jumpcloud: None,
+            ..settings
+        };
         let mut providers = HashMap::new();
 
         if let Some(cfg) = settings.google.as_ref() {

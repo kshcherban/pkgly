@@ -214,6 +214,7 @@ fn merge_oauth2_settings_sanitizes_paths_and_mappings() {
             redirect_path: None,
         }),
         microsoft: None,
+        jumpcloud: None,
         generic_providers: Default::default(),
         casbin: None,
         group_role_mappings: vec![],
@@ -232,6 +233,7 @@ fn merge_oauth2_settings_sanitizes_paths_and_mappings() {
             redirect_path: Some("callback".into()),
         }),
         microsoft: None,
+        jumpcloud: None,
         generic_providers: Default::default(),
         casbin: None,
         group_role_mappings: vec![
@@ -271,6 +273,102 @@ fn merge_oauth2_settings_sanitizes_paths_and_mappings() {
         merged.google.as_ref().map(|cfg| cfg.scopes.clone()),
         Some(vec!["OpenID".into(), "email".into()])
     );
+}
+
+fn jumpcloud_request(secret: Option<&str>) -> OAuth2JumpCloudSettingsRequest {
+    OAuth2JumpCloudSettingsRequest {
+        client_id: " jc-client ".into(),
+        client_secret: secret.map(str::to_string),
+        scopes: vec![],
+        redirect_path: Some(" ".into()),
+        token_endpoint_auth_method: None,
+    }
+}
+
+#[test]
+fn merge_jumpcloud_settings_applies_defaults_and_requires_a_secret_initially() {
+    assert!(merge_jumpcloud_settings(None, None).unwrap().is_none());
+    assert!(merge_jumpcloud_settings(None, Some(jumpcloud_request(None))).is_err());
+    assert!(merge_jumpcloud_settings(None, Some(jumpcloud_request(Some("  ")))).is_err());
+
+    let merged = merge_jumpcloud_settings(None, Some(jumpcloud_request(Some(" s3cret "))))
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.client_id, "jc-client");
+    assert_eq!(merged.client_secret, "s3cret");
+    assert_eq!(merged.scopes, vec!["openid", "profile", "email"]);
+    assert_eq!(merged.redirect_path, None);
+    assert_eq!(merged.token_endpoint_auth_method, "client_secret_basic");
+}
+
+#[test]
+fn merge_jumpcloud_settings_keeps_the_saved_secret_and_honors_the_auth_method() {
+    let current = OAuth2JumpCloudConfig {
+        client_id: "jc-client".into(),
+        client_secret: "saved".into(),
+        ..Default::default()
+    };
+    let mut request = jumpcloud_request(None);
+    request.token_endpoint_auth_method = Some("client_secret_post".into());
+    let merged = merge_jumpcloud_settings(Some(&current), Some(request))
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.client_secret, "saved");
+    assert_eq!(merged.token_endpoint_auth_method, "client_secret_post");
+}
+
+fn settings_request_with(
+    jumpcloud: Option<OAuth2JumpCloudSettingsRequest>,
+    generic_id: Option<&str>,
+) -> OAuth2SettingsRequest {
+    serde_json::from_value(json!({
+        "enabled": true,
+        "login_path": "/api/user/oauth2/login",
+        "callback_path": "/api/user/oauth2/callback",
+        "auto_create_users": false,
+        "generic_providers": generic_id.map(|id| vec![json!({
+            "id": id, "display_name": "Other", "enabled": false
+        })]),
+        "group_role_mappings": [
+            {"provider": "jumpcloud", "group": "pkgly-users", "roles": ["viewer"]}
+        ],
+        "jumpcloud": jumpcloud.map(|jc| json!({
+            "client_id": jc.client_id, "client_secret": jc.client_secret
+        })),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn merge_oauth2_settings_accepts_builtin_jumpcloud_and_its_role_mappings() {
+    let request = settings_request_with(Some(jumpcloud_request(Some("secret"))), None);
+    let merged = merge_oauth2_settings(None, request).unwrap();
+    assert_eq!(merged.jumpcloud.as_ref().unwrap().client_id, "jc-client");
+    assert_eq!(merged.group_role_mappings.len(), 1);
+    let response = serde_json::to_value(build_oauth2_response(&merged)).unwrap();
+    assert_eq!(response["jumpcloud"]["client_id"], "jc-client");
+    assert_eq!(response["jumpcloud"]["client_secret_configured"], true);
+    assert_eq!(
+        response["jumpcloud"]["token_endpoint_auth_method"],
+        "client_secret_basic"
+    );
+    assert!(response["jumpcloud"].get("client_secret").is_none());
+}
+
+#[test]
+fn merge_oauth2_settings_rejects_builtin_jumpcloud_next_to_a_custom_jumpcloud() {
+    let request = settings_request_with(Some(jumpcloud_request(Some("secret"))), Some("jumpcloud"));
+    assert!(merge_oauth2_settings(None, request).is_err());
+}
+
+#[test]
+fn merge_oauth2_settings_keeps_a_custom_jumpcloud_provider_working() {
+    let request = settings_request_with(None, Some("jumpcloud"));
+    let merged = merge_oauth2_settings(None, request).unwrap();
+    assert!(merged.jumpcloud.is_none());
+    assert_eq!(merged.generic_providers[0].id, "jumpcloud");
+    let response = serde_json::to_value(build_oauth2_response(&merged)).unwrap();
+    assert!(response.get("jumpcloud").is_none());
 }
 
 #[test]

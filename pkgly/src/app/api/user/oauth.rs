@@ -39,6 +39,7 @@ use super::{
 };
 
 mod accounts;
+mod claims;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -82,9 +83,9 @@ struct IdTokenClaims {
     name: Option<String>,
     #[serde(default)]
     given_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "claims::roles_claim")]
     roles: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "claims::groups_claim")]
     groups: Option<Vec<String>>,
 }
 
