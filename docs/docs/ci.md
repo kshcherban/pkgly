@@ -4,11 +4,25 @@ PR integration checks use read-only access to published images and run the full
 suite against the checked-out scripts and fixtures. Pushing another commit
 cancels the superseded checks for that PR.
 
+## Cargo tests
+
+Pushes to `main` that change Rust manifests, the lockfile, toolchain settings,
+Cargo configuration or the PR workflow warm the `workspace-tests` cache with
+`cargo test --workspace --no-run` on a cache miss. PRs can restore that cache
+and always run the full workspace tests. Caches saved by a PR are scoped to
+that PR. Both jobs disable incremental compilation and test debug information
+to reduce artifact size. Backtraces may have less source detail.
+
+To diagnose recompilation, rerun the Cargo job once after its first run saves
+the cache. Attempt 2 enables Cargo fingerprint logging. Check the cache restore
+step for a hit and the test step for stale files or missing fingerprints.
+
 ## Pkgly image
 
-For changes confined to `charts/`, `docs/`, and `tests/`, CI pulls the
+For changes confined to `charts/`, `docs/`, `tests/`, `.github/`, `scripts/ci/`
+and the root `README.md`, CI pulls the
 application image tagged with the exact PR base SHA and uses it as `pkgly:test`.
-These directories are outside the application's build inputs. Update the
+These paths are outside the application's build inputs. Update the
 allowlist in `scripts/ci/base-image.sh` if the Dockerfile starts consuming them.
 
 Any other changed path, unavailable base commit, or failed image pull falls
