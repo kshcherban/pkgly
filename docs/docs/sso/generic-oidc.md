@@ -64,8 +64,11 @@ IDs accept lowercase letters, digits, hyphens, and underscores, with a maximum o
 IDs must be unique, including disabled providers. Google, Microsoft, and existing Microsoft aliases are reserved.
 The login label can change without changing the ID. Login buttons use configuration order after the built-in providers.
 Use the provider ID in group-to-role mappings.
-The `groups` and `roles` claims may be lists, single strings, or JSON-array or comma-separated strings;
-see [Group and role claim formats](./oauth-accounts.md#group-and-role-claim-formats).
+By default, a scalar `groups` or `roles` claim such as `Finance, Europe` names one membership, just like `["Finance, Europe"]`.
+Splitting that name could grant administrator access through a mapping for `Finance`.
+Only enable **Split scalar groups and roles on commas** (`split_scalar_claims_on_comma = true`) if the provider guarantees comma-delimited values and neither group nor role names can contain commas.
+This setting defaults to `false` for each provider, including existing configurations. Arrays and JSON-array strings keep each element intact.
+See [Group and role claim formats](./oauth-accounts.md#group-and-role-claim-formats).
 Select **Add mapping** above the mapping cards. Each card has its own **Remove** button.
 Disabled providers retain their configuration. You can disable all custom providers and keep password login available.
 Removing a custom provider also removes its role mappings in the editor. The API rejects mappings for unknown custom provider IDs.
@@ -75,12 +78,14 @@ Removing a custom provider also removes its role mappings in the editor. The API
 JumpCloud has its own card beside Google and Microsoft Entra ID under **OAuth2 Providers**, a **JumpCloud** login button, and a **JumpCloud** entry in the group-mapping provider list.
 Create a Custom OIDC application in JumpCloud with the Pkgly callback URI and the Authorization Code grant, then enter its client ID and secret.
 Pkgly fixes the issuer (`https://oauth.id.jumpcloud.com/`, including the trailing slash) and endpoints, so no discovery request is needed.
+The JumpCloud preset also leaves comma splitting off. If your JumpCloud groups attribute sends comma-separated names, verify the naming restriction above and enable the setting on the JumpCloud card.
 Scopes default to `openid profile email`. JumpCloud lists no `groups` scope, so enable the groups attribute in the application's attribute mapping instead.
 Set **Client authentication** to match the JumpCloud application. Pkgly defaults to HTTP Basic (`client_secret_basic`).
 Menu names follow the JumpCloud console at the time of writing and may differ in your tenant.
 
 ```toml
 [security.oauth2.jumpcloud]
+split_scalar_claims_on_comma = false
 client_id = "<client id>"
 client_secret = "<supply securely>"
 scopes = ["openid", "profile", "email"]

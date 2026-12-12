@@ -241,6 +241,8 @@ pub struct OAuth2GoogleConfig {
     pub scopes: Vec<String>,
     /// Optional explicit redirect path override.
     pub redirect_path: Option<String>,
+    /// Split scalar groups and roles only for providers that guarantee comma delimiters.
+    pub split_scalar_claims_on_comma: bool,
 }
 
 impl Default for OAuth2GoogleConfig {
@@ -254,6 +256,7 @@ impl Default for OAuth2GoogleConfig {
                 "email".to_string(),
             ],
             redirect_path: None,
+            split_scalar_claims_on_comma: false,
         }
     }
 }
@@ -271,6 +274,8 @@ pub struct OAuth2MicrosoftConfig {
     pub scopes: Vec<String>,
     /// Optional explicit redirect path override.
     pub redirect_path: Option<String>,
+    /// Split scalar groups and roles only for providers that guarantee comma delimiters.
+    pub split_scalar_claims_on_comma: bool,
 }
 
 impl Default for OAuth2MicrosoftConfig {
@@ -285,6 +290,7 @@ impl Default for OAuth2MicrosoftConfig {
                 "email".to_string(),
             ],
             redirect_path: None,
+            split_scalar_claims_on_comma: false,
         }
     }
 }
@@ -306,6 +312,8 @@ pub struct OAuth2JumpCloudConfig {
     pub scopes: Vec<String>,
     /// Optional explicit redirect path override.
     pub redirect_path: Option<String>,
+    /// Split scalar groups and roles only for providers that guarantee comma delimiters.
+    pub split_scalar_claims_on_comma: bool,
     /// Must match the application's client authentication type:
     /// `client_secret_basic` (Pkgly default) or `client_secret_post`.
     pub token_endpoint_auth_method: String,
@@ -322,6 +330,7 @@ impl Default for OAuth2JumpCloudConfig {
                 "email".to_string(),
             ],
             redirect_path: None,
+            split_scalar_claims_on_comma: false,
             token_endpoint_auth_method: "client_secret_basic".to_string(),
         }
     }
@@ -347,6 +356,7 @@ impl OAuth2JumpCloudConfig {
             client_secret: self.client_secret.clone(),
             scopes: self.scopes.clone(),
             redirect_path: self.redirect_path.clone(),
+            split_scalar_claims_on_comma: self.split_scalar_claims_on_comma,
             endpoints: Some(OAuth2GenericEndpoints {
                 authorization_url: "https://oauth.id.jumpcloud.com/oauth2/auth".to_string(),
                 token_url: "https://oauth.id.jumpcloud.com/oauth2/token".to_string(),
@@ -466,6 +476,8 @@ pub struct OAuth2GenericConfig {
     pub scopes: Vec<String>,
     /// Optional callback override.
     pub redirect_path: Option<String>,
+    /// Split scalar groups and roles only for providers that guarantee comma delimiters.
+    pub split_scalar_claims_on_comma: bool,
     /// Saved endpoints. Required when the provider is enabled.
     pub endpoints: Option<OAuth2GenericEndpoints>,
     /// Supported client authentication method: client_secret_basic or client_secret_post.
@@ -486,6 +498,7 @@ impl Default for OAuth2GenericConfig {
             client_secret: String::new(),
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
             redirect_path: None,
+            split_scalar_claims_on_comma: false,
             endpoints: None,
             token_endpoint_auth_method: "client_secret_basic".into(),
             id_token_signing_alg: "RS256".into(),

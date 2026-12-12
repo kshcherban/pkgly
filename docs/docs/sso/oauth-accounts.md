@@ -62,11 +62,11 @@ A claim in an unexpected shape never fails the login; at worst it contributes no
 | List of strings, `["a", "b"]` | The strings, trimmed. Empty and non-string elements (numbers, booleans, objects, `null`, nested lists) are dropped. Elements are never split on commas, so `"CN=ops,OU=teams"` stays one value. |
 | Single string, `"engineering-all"` | One value. |
 | String holding a JSON array, `"[\"a\",\"b\"]"` | Parsed as that array, then treated like a list. JumpCloud sends this for a constant attribute. |
-| Comma-separated string, `"a, b,c"` | Split on commas and trimmed. Whitespace is not a separator, so `"Engineering Team"` is one value. |
+| Comma-separated string, `"a, b,c"` | One trimmed name by default. With `split_scalar_claims_on_comma = true`, split on commas, trim each entry and discard empty entries. Whitespace is not a separator, so `"Engineering Team"` is one value. |
 | Empty or blank string, `""` | No values. |
 | Any other type (number, boolean, object) | Ignored with a warning in the server log. |
 
-A string that starts with `[` but is not valid JSON, such as `"[a,b"`, is split on commas like any other string.
+A string that starts with `[` but is not valid JSON, such as `"[a,b"`, stays one trimmed literal even when splitting is enabled. Enable splitting only when the provider guarantees commas are separators. Otherwise a fragment of a name could match a privileged role mapping.
 Pkgly merges `roles` and `groups`, removes duplicates, and then applies your group-to-role mappings.
 The log records the claim name and the kind of value that was ignored, never the value itself.
 

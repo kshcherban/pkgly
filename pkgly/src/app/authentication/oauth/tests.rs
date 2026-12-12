@@ -10,6 +10,7 @@ fn google_settings() -> OAuth2Settings {
         client_secret: "client-secret".to_string(),
         scopes: vec!["openid".to_string(), "profile".to_string()],
         redirect_path: None,
+        split_scalar_claims_on_comma: false,
     });
     settings
 }
@@ -287,4 +288,26 @@ fn custom_jumpcloud_provider_still_registers_under_the_same_kind() {
         service.provider_descriptors()[0].display_name,
         "JumpCloud (custom)"
     );
+}
+
+#[test]
+fn scalar_claim_splitting_defaults_off_and_is_scoped_to_provider() {
+    let mut settings = jumpcloud_settings(None);
+    assert!(
+        !settings
+            .jumpcloud
+            .as_ref()
+            .unwrap()
+            .split_scalar_claims_on_comma
+    );
+    settings
+        .jumpcloud
+        .as_mut()
+        .unwrap()
+        .split_scalar_claims_on_comma = true;
+    settings.google = google_settings().google;
+    let service = OAuth2Service::new(settings).unwrap().unwrap();
+    assert!(service.split_scalar_claims_on_comma(&"jumpcloud".parse().unwrap()));
+    assert!(!service.split_scalar_claims_on_comma(&OAuth2ProviderKind::Google));
+    assert!(!service.split_scalar_claims_on_comma(&OAuth2ProviderKind::Microsoft));
 }

@@ -166,12 +166,14 @@ fn merge_google_settings_keeps_existing_secret_when_omitted() {
         client_secret: "super-secret".into(),
         scopes: vec!["openid".into(), "email".into()],
         redirect_path: None,
+        split_scalar_claims_on_comma: false,
     };
     let request = Some(OAuth2ProviderSettingsRequest {
         client_id: "google-client".into(),
         client_secret: None,
         scopes: vec!["openid".into(), "email".into()],
         redirect_path: None,
+        split_scalar_claims_on_comma: false,
     });
 
     let merged = merge_google_settings(Some(&current), request).expect("merge success");
@@ -192,6 +194,7 @@ fn merge_google_settings_requires_secret_initially() {
         client_secret: None,
         scopes: vec!["openid".into()],
         redirect_path: None,
+        split_scalar_claims_on_comma: false,
     });
 
     let merged = merge_google_settings(None, request);
@@ -212,6 +215,7 @@ fn merge_oauth2_settings_sanitizes_paths_and_mappings() {
             client_secret: "secret".into(),
             scopes: vec!["openid".into()],
             redirect_path: None,
+            split_scalar_claims_on_comma: false,
         }),
         microsoft: None,
         jumpcloud: None,
@@ -231,6 +235,7 @@ fn merge_oauth2_settings_sanitizes_paths_and_mappings() {
             client_secret: None,
             scopes: vec!["OpenID".into(), "email".into(), "".into()],
             redirect_path: Some("callback".into()),
+            split_scalar_claims_on_comma: false,
         }),
         microsoft: None,
         jumpcloud: None,
@@ -281,6 +286,7 @@ fn jumpcloud_request(secret: Option<&str>) -> OAuth2JumpCloudSettingsRequest {
         client_secret: secret.map(str::to_string),
         scopes: vec![],
         redirect_path: Some(" ".into()),
+        split_scalar_claims_on_comma: false,
         token_endpoint_auth_method: None,
     }
 }
@@ -309,11 +315,13 @@ fn merge_jumpcloud_settings_keeps_the_saved_secret_and_honors_the_auth_method() 
         ..Default::default()
     };
     let mut request = jumpcloud_request(None);
+    request.split_scalar_claims_on_comma = true;
     request.token_endpoint_auth_method = Some("client_secret_post".into());
     let merged = merge_jumpcloud_settings(Some(&current), Some(request))
         .unwrap()
         .unwrap();
     assert_eq!(merged.client_secret, "saved");
+    assert!(merged.split_scalar_claims_on_comma);
     assert_eq!(merged.token_endpoint_auth_method, "client_secret_post");
 }
 
@@ -1185,6 +1193,7 @@ fn generic_provider_response_preserves_configuration_and_masks_secret() {
             client_secret: secret.into(),
             scopes: vec!["openid".into(), "groups".into()],
             redirect_path: Some("/api/user/oauth2/callback".into()),
+            split_scalar_claims_on_comma: false,
             endpoints: Some(OAuth2GenericEndpoints {
                 authorization_url: "https://id.example/authorize".into(),
                 token_url: "https://id.example/token".into(),
@@ -1200,4 +1209,17 @@ fn generic_provider_response_preserves_configuration_and_masks_secret() {
         assert_eq!(response, expected);
         assert!(response.get("client_secret").is_none());
     }
+}
+
+#[test]
+fn scalar_claim_opt_in_survives_generic_settings_round_trip() {
+    let mut provider = json!({"id":"company","enabled":false,"client_id":"pkgly"});
+    let legacy: OAuth2GenericConfig = serde_json::from_value(provider.clone()).unwrap();
+    assert!(!legacy.split_scalar_claims_on_comma);
+    provider["split_scalar_claims_on_comma"] = json!(true);
+    let request = serde_json::from_value(json!([provider])).unwrap();
+    let merged = merge_generic_settings(None, Some(request)).unwrap();
+    let stored = serde_json::to_value(&merged[0]).unwrap();
+    let restored = serde_json::from_value(stored).unwrap();
+    assert!(build_generic_provider_response(&restored).split_scalar_claims_on_comma);
 }

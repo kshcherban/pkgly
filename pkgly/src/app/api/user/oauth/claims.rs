@@ -1,71 +1,44 @@
-// ABOUTME: Tolerant deserializers for list-valued ID-token claims such as `groups` and `roles`.
+// ABOUTME: Tolerant parsing for list-valued ID-token claims such as `groups` and `roles`.
 // ABOUTME: Providers disagree on the claim shape, so a bad value must never fail a login.
-use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-/// Deserialize the `roles` claim with [`lenient_string_list`].
-pub(super) fn roles_claim<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    lenient_string_list("roles", deserializer)
-}
-
-/// Deserialize the `groups` claim with [`lenient_string_list`].
-pub(super) fn groups_claim<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    lenient_string_list("groups", deserializer)
-}
-
-/// Read a list-like claim without ever rejecting the token over its shape.
-///
-/// Accepted shapes:
-/// - missing or `null` → `None`
-/// - array → its string elements, trimmed, in order; empty and non-string
-///   elements are dropped. Elements are never split on commas.
-/// - string → a string holding a JSON array (`"[\"a\",\"b\"]"`) is parsed as that
-///   array; any other string is split on commas. Entries are trimmed and empty
-///   entries dropped. Whitespace is not a separator, so `"Engineering Team"`
-///   stays one group.
-/// - anything else (number, bool, object) → `None`, logged at warn level.
-///
-/// Values are never logged because group names can be sensitive.
-pub(super) fn lenient_string_list<'de, D>(
+/// Normalize verified claims after selecting the provider's delimiter policy.
+/// Never log group or role names.
+pub(super) fn lenient_string_list(
     claim: &'static str,
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(match value {
+    value: Option<&Value>,
+    split: bool,
+) -> Option<Vec<String>> {
+    match value? {
         Value::Null => None,
-        Value::Array(items) => Some(strings_from_array(claim, &items)),
-        Value::String(text) => Some(strings_from_text(claim, &text)),
+        Value::Array(items) => Some(strings_from_array(claim, items)),
+        Value::String(text) => Some(strings_from_text(claim, text, split)),
         other => {
             warn!(
                 claim,
-                kind = value_kind(&other),
+                kind = value_kind(other),
                 "Ignoring claim with unsupported type"
             );
             None
         }
-    })
+    }
 }
 
-fn strings_from_text(claim: &'static str, text: &str) -> Vec<String> {
+fn strings_from_text(claim: &'static str, text: &str, split: bool) -> Vec<String> {
     let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
     if text.starts_with('[') {
-        match serde_json::from_str::<Vec<Value>>(text) {
-            Ok(items) => return strings_from_array(claim, &items),
-            Err(_) => debug!(
-                claim,
-                "Claim looks like a JSON array but is not; splitting on commas"
-            ),
-        }
+        return match serde_json::from_str::<Vec<Value>>(text) {
+            Ok(items) => strings_from_array(claim, &items),
+            Err(_) => vec![text.to_owned()],
+        };
+    }
+    // JSON-like objects and quoted strings can also contain literal commas.
+    if !split || text.starts_with(['{', '"']) {
+        return vec![text.to_owned()];
     }
     text.split(',')
         .map(str::trim)

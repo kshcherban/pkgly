@@ -375,6 +375,7 @@ describe("AdminSystem.vue", () => {
           client_secret: "jc-secret",
           scopes: ["openid", "profile", "email"],
           redirect_path: null,
+          split_scalar_claims_on_comma: false,
           token_endpoint_auth_method: "client_secret_basic",
         },
         generic_providers: [],
@@ -403,6 +404,7 @@ describe("AdminSystem.vue", () => {
       if (url === "/api/security/oauth2") {
         response.data.enabled = true;
         response.data.jumpcloud = {
+          split_scalar_claims_on_comma: true,
           client_id: "jc-client",
           scopes: ["openid", "profile", "email"],
           redirect_path: null,
@@ -433,6 +435,7 @@ describe("AdminSystem.vue", () => {
       "/api/security/oauth2",
       expect.objectContaining({
         jumpcloud: expect.objectContaining({
+          split_scalar_claims_on_comma: true,
           client_id: "jc-client",
           client_secret: null,
           token_endpoint_auth_method: "client_secret_post",
@@ -591,6 +594,7 @@ describe("AdminSystem.vue", () => {
       { title: "JumpCloud", value: "jumpcloud" },
       { title: "Updated label", value: "partner-login" },
     ]);
+    await wrapper.get('[data-testid="generic-split-claims"]').setValue(true);
     await provider.get("select").setValue("google");
     await wrapper.get("form.oauthForm").trigger("submit");
     await flushPromises();
@@ -601,6 +605,7 @@ describe("AdminSystem.vue", () => {
           expect.objectContaining({
             id: "partner-login",
             display_name: "Updated label",
+            split_scalar_claims_on_comma: true,
             enabled: false,
             client_secret: null,
           }),

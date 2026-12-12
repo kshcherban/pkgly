@@ -58,6 +58,7 @@ interface EditableOAuthProvider {
   client_secret: string;
   secretConfigured: boolean;
   scopes: string;
+  split_scalar_claims_on_comma: boolean;
   redirect_path: string;
   tenant_id?: string;
   token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post";
@@ -102,6 +103,7 @@ interface OAuth2ProviderUpdatePayload {
   client_id: string;
   client_secret: string | null;
   scopes: string[];
+  split_scalar_claims_on_comma: boolean;
   redirect_path: string | null;
   tenant_id?: string | null;
 }
@@ -517,6 +519,7 @@ function defaultProvider(): EditableOAuthProvider {
     client_secret: "",
     secretConfigured: false,
     scopes: "openid profile email",
+    split_scalar_claims_on_comma: false,
     redirect_path: "",
     tenant_id: "",
   };
@@ -643,6 +646,7 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     form.google.client_id = settings.google.client_id;
     form.google.secretConfigured = settings.google.client_secret_configured;
     form.google.scopes = settings.google.scopes.join(" ");
+    form.google.split_scalar_claims_on_comma = settings.google.split_scalar_claims_on_comma ?? false;
     form.google.redirect_path = settings.google.redirect_path ?? "";
   }
 
@@ -651,6 +655,7 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     form.microsoft.client_id = settings.microsoft.client_id;
     form.microsoft.secretConfigured = settings.microsoft.client_secret_configured;
     form.microsoft.scopes = settings.microsoft.scopes.join(" ");
+    form.microsoft.split_scalar_claims_on_comma = settings.microsoft.split_scalar_claims_on_comma ?? false;
     form.microsoft.redirect_path = settings.microsoft.redirect_path ?? "";
     form.microsoft.tenant_id = settings.microsoft.tenant_id ?? "";
   }
@@ -660,6 +665,7 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     form.jumpcloud.client_id = settings.jumpcloud.client_id;
     form.jumpcloud.secretConfigured = settings.jumpcloud.client_secret_configured;
     form.jumpcloud.scopes = settings.jumpcloud.scopes.join(" ");
+    form.jumpcloud.split_scalar_claims_on_comma = settings.jumpcloud.split_scalar_claims_on_comma ?? false;
     form.jumpcloud.redirect_path = settings.jumpcloud.redirect_path ?? "";
     form.jumpcloud.token_endpoint_auth_method =
       settings.jumpcloud.token_endpoint_auth_method ?? "client_secret_basic";
@@ -674,6 +680,7 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     secretConfigured: provider.client_secret_configured,
     scopes: provider.scopes.join(" "),
     trusted_audiences: [...(provider.trusted_audiences ?? [])],
+    split_scalar_claims_on_comma: provider.split_scalar_claims_on_comma ?? false,
     redirect_path: provider.redirect_path ?? "",
     authorization_url: provider.endpoints?.authorization_url ?? "",
     token_url: provider.endpoints?.token_url ?? "",
@@ -717,6 +724,7 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
             ? null
             : null,
         scopes: sanitizeScopes(settings.google.scopes),
+        split_scalar_claims_on_comma: settings.google.split_scalar_claims_on_comma,
         redirect_path: sanitizeOptional(settings.google.redirect_path),
       }
     : null;
@@ -730,6 +738,7 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
             ? null
             : null,
         scopes: sanitizeScopes(settings.microsoft.scopes),
+        split_scalar_claims_on_comma: settings.microsoft.split_scalar_claims_on_comma,
         redirect_path: sanitizeOptional(settings.microsoft.redirect_path),
         tenant_id: sanitizeOptional(settings.microsoft.tenant_id ?? ""),
       }
@@ -741,6 +750,7 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
           client_id: settings.jumpcloud.client_id.trim(),
           client_secret: settings.jumpcloud.client_secret.trim() || null,
           scopes: sanitizeScopes(settings.jumpcloud.scopes),
+          split_scalar_claims_on_comma: settings.jumpcloud.split_scalar_claims_on_comma,
           redirect_path: sanitizeOptional(settings.jumpcloud.redirect_path),
           token_endpoint_auth_method:
             settings.jumpcloud.token_endpoint_auth_method ?? "client_secret_basic",
@@ -786,6 +796,7 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
       ),
       client_secret: provider.client_secret || null,
       scopes: sanitizeScopes(provider.scopes),
+      split_scalar_claims_on_comma: provider.split_scalar_claims_on_comma,
       redirect_path: sanitizeOptional(provider.redirect_path),
       token_endpoint_auth_method: provider.token_endpoint_auth_method,
       id_token_signing_alg: "RS256",
@@ -1245,6 +1256,14 @@ function removeOidcProvider(id: string) {
               autocomplete="off">
               Scopes (space or comma separated)
             </TextInput>
+            <label>
+              <input
+                v-model="oauthForm.google.split_scalar_claims_on_comma"
+                data-testid="google-split-claims"
+                :disabled="!oauthForm.enabled || !oauthForm.google.enabled"
+                type="checkbox" />
+              Split scalar groups and roles on commas only if names cannot contain commas
+            </label>
             <TextInput
               id="google-redirect"
               v-model="oauthForm.google.redirect_path"
@@ -1305,6 +1324,14 @@ function removeOidcProvider(id: string) {
               autocomplete="off">
               Scopes (space or comma separated)
             </TextInput>
+            <label>
+              <input
+                v-model="oauthForm.microsoft.split_scalar_claims_on_comma"
+                data-testid="microsoft-split-claims"
+                :disabled="!oauthForm.enabled || !oauthForm.microsoft.enabled"
+                type="checkbox" />
+              Split scalar groups and roles on commas only if names cannot contain commas
+            </label>
             <TextInput
               id="microsoft-redirect"
               v-model="oauthForm.microsoft.redirect_path"
@@ -1365,6 +1392,14 @@ function removeOidcProvider(id: string) {
               autocomplete="off">
               Scopes (space or comma separated)
             </TextInput>
+            <label>
+              <input
+                v-model="oauthForm.jumpcloud.split_scalar_claims_on_comma"
+                data-testid="jumpcloud-split-claims"
+                :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+                type="checkbox" />
+              Split scalar groups and roles on commas only if names cannot contain commas
+            </label>
             <TextInput
               id="jumpcloud-redirect"
               v-model="oauthForm.jumpcloud.redirect_path"
@@ -1493,6 +1528,13 @@ function removeOidcProvider(id: string) {
                   Add audience
                 </v-btn>
               </div>
+              <label>
+                <input
+                  v-model="provider.split_scalar_claims_on_comma"
+                  data-testid="generic-split-claims"
+                  type="checkbox" />
+                Split scalar groups and roles on commas only if names cannot contain commas
+              </label>
               <TextInput
                 :id="`generic-callback-${provider.rowId}`"
                 v-model="provider.redirect_path"

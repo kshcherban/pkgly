@@ -60,6 +60,7 @@ struct OAuth2ProviderSettingsResponse {
     client_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     redirect_path: Option<String>,
+    split_scalar_claims_on_comma: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant_id: Option<String>,
     scopes: Vec<String>,
@@ -71,6 +72,7 @@ struct OAuth2JumpCloudSettingsResponse {
     client_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     redirect_path: Option<String>,
+    split_scalar_claims_on_comma: bool,
     scopes: Vec<String>,
     token_endpoint_auth_method: String,
     client_secret_configured: bool,
@@ -92,6 +94,7 @@ struct GenericProviderResponse {
     trusted_audiences: Vec<String>,
     scopes: Vec<String>,
     redirect_path: Option<String>,
+    split_scalar_claims_on_comma: bool,
     endpoints: Option<OAuth2GenericEndpoints>,
     token_endpoint_auth_method: String,
     id_token_signing_alg: String,
@@ -138,6 +141,8 @@ struct OAuth2ProviderSettingsRequest {
     scopes: Vec<String>,
     #[serde(default)]
     redirect_path: Option<String>,
+    #[serde(default)]
+    split_scalar_claims_on_comma: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -151,6 +156,8 @@ struct OAuth2MicrosoftSettingsRequest {
     scopes: Vec<String>,
     #[serde(default)]
     redirect_path: Option<String>,
+    #[serde(default)]
+    split_scalar_claims_on_comma: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -162,6 +169,8 @@ struct OAuth2JumpCloudSettingsRequest {
     scopes: Vec<String>,
     #[serde(default)]
     redirect_path: Option<String>,
+    #[serde(default)]
+    split_scalar_claims_on_comma: bool,
     /// `client_secret_basic` (default) or `client_secret_post`.
     #[serde(default)]
     token_endpoint_auth_method: Option<String>,
@@ -278,6 +287,7 @@ fn build_generic_provider_response(cfg: &OAuth2GenericConfig) -> GenericProvider
         trusted_audiences: cfg.trusted_audiences.clone(),
         scopes: cfg.scopes.clone(),
         redirect_path: cfg.redirect_path.clone(),
+        split_scalar_claims_on_comma: cfg.split_scalar_claims_on_comma,
         endpoints: cfg.endpoints.clone(),
         token_endpoint_auth_method: cfg.token_endpoint_auth_method.clone(),
         id_token_signing_alg: cfg.id_token_signing_alg.clone(),
@@ -292,6 +302,7 @@ fn build_oauth2_response(settings: &OAuth2Settings) -> OAuth2SettingsResponse {
         .map(|cfg| OAuth2ProviderSettingsResponse {
             client_id: cfg.client_id.clone(),
             redirect_path: cfg.redirect_path.clone(),
+            split_scalar_claims_on_comma: cfg.split_scalar_claims_on_comma,
             tenant_id: None,
             scopes: cfg.scopes.clone(),
             client_secret_configured: !cfg.client_secret.is_empty(),
@@ -302,6 +313,7 @@ fn build_oauth2_response(settings: &OAuth2Settings) -> OAuth2SettingsResponse {
         .map(|cfg| OAuth2ProviderSettingsResponse {
             client_id: cfg.client_id.clone(),
             redirect_path: cfg.redirect_path.clone(),
+            split_scalar_claims_on_comma: cfg.split_scalar_claims_on_comma,
             tenant_id: cfg.tenant_id.clone(),
             scopes: cfg.scopes.clone(),
             client_secret_configured: !cfg.client_secret.is_empty(),
@@ -312,6 +324,7 @@ fn build_oauth2_response(settings: &OAuth2Settings) -> OAuth2SettingsResponse {
         .map(|cfg| OAuth2JumpCloudSettingsResponse {
             client_id: cfg.client_id.clone(),
             redirect_path: cfg.redirect_path.clone(),
+            split_scalar_claims_on_comma: cfg.split_scalar_claims_on_comma,
             scopes: cfg.scopes.clone(),
             token_endpoint_auth_method: cfg.token_endpoint_auth_method.clone(),
             client_secret_configured: !cfg.client_secret.is_empty(),
@@ -531,6 +544,7 @@ fn merge_google_settings(
         client_secret: secret,
         scopes: sanitize_scopes(req.scopes),
         redirect_path: sanitize_optional(req.redirect_path),
+        split_scalar_claims_on_comma: req.split_scalar_claims_on_comma,
     }))
 }
 
@@ -566,6 +580,7 @@ fn merge_microsoft_settings(
         tenant_id: sanitize_optional(req.tenant_id),
         scopes: sanitize_scopes(req.scopes),
         redirect_path: sanitize_optional(req.redirect_path),
+        split_scalar_claims_on_comma: req.split_scalar_claims_on_comma,
     }))
 }
 
@@ -600,6 +615,7 @@ fn merge_jumpcloud_settings(
         client_secret: secret,
         scopes: sanitize_scopes(req.scopes),
         redirect_path: sanitize_optional(req.redirect_path),
+        split_scalar_claims_on_comma: req.split_scalar_claims_on_comma,
         token_endpoint_auth_method: sanitize_optional(req.token_endpoint_auth_method)
             .unwrap_or_else(|| OAuth2JumpCloudConfig::default().token_endpoint_auth_method),
     }))

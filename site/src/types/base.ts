@@ -109,6 +109,7 @@ export interface OidcProviderConfig {
 export type OAuth2ProviderKind = string;
 
 export interface OAuth2ProviderSummary {
+  split_scalar_claims_on_comma?: boolean;
   client_id: string;
   redirect_path?: string | null;
   tenant_id?: string | null;
