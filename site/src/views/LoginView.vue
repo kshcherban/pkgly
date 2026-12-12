@@ -277,6 +277,8 @@ function providerLabel(config: InstanceOAuth2Provider): string {
       return "Google";
     case "microsoft":
       return "Microsoft";
+    case "jumpcloud":
+      return "JumpCloud";
     default:
       return provider.charAt(0).toUpperCase() + provider.slice(1);
   }

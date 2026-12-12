@@ -208,3 +208,83 @@ async fn builtin_token_verification_rejects_malformed_tokens_and_custom_provider
         .unwrap_err();
     assert_eq!(error, "Unexpected generic provider");
 }
+
+fn jumpcloud_settings(redirect_path: Option<&str>) -> OAuth2Settings {
+    serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "redirect_base_url": "https://pkgly.example",
+        "jumpcloud": {
+            "client_id": "jc-client", "client_secret": "jc-secret",
+            "redirect_path": redirect_path
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn builtin_jumpcloud_authorization_uses_fixed_endpoints_and_nonce() {
+    let service = OAuth2Service::new(jumpcloud_settings(None))
+        .unwrap()
+        .unwrap();
+    let kind: OAuth2ProviderKind = "jumpcloud".parse().unwrap();
+    let redirect = service
+        .begin_authorization(kind, Some("https://pkgly.example"), None)
+        .unwrap();
+    let url = redirect.authorization_url.as_str();
+    assert!(
+        url.starts_with("https://oauth.id.jumpcloud.com/oauth2/auth?"),
+        "{url}"
+    );
+    assert!(url.contains("client_id=jc-client"));
+    assert!(url.contains("scope=openid+profile+email"));
+    assert!(url.contains("code_challenge_method=S256"));
+    assert!(url.contains("nonce="));
+}
+
+#[test]
+fn builtin_jumpcloud_is_listed_after_google_and_microsoft_with_its_label() {
+    let mut settings = jumpcloud_settings(Some("/jc/callback"));
+    settings.google = google_settings().google;
+    let service = OAuth2Service::new(settings).unwrap().unwrap();
+    let listed: Vec<_> = service
+        .provider_descriptors()
+        .into_iter()
+        .map(|d| (d.provider, d.display_name, d.redirect_path))
+        .collect();
+    assert_eq!(listed[0].0, "google");
+    assert_eq!(
+        listed[1],
+        (
+            "jumpcloud".to_string(),
+            "JumpCloud".to_string(),
+            Some("/jc/callback".to_string())
+        )
+    );
+}
+
+#[test]
+fn builtin_jumpcloud_without_credentials_is_not_a_provider() {
+    let mut settings = jumpcloud_settings(None);
+    settings.jumpcloud.as_mut().unwrap().client_secret.clear();
+    assert!(OAuth2Service::new(settings).is_err());
+}
+
+#[test]
+fn custom_jumpcloud_provider_still_registers_under_the_same_kind() {
+    let settings: OAuth2Settings = serde_json::from_value(serde_json::json!({
+        "enabled": true, "redirect_base_url": "https://pkgly.example",
+        "generic_providers": [{"id": "jumpcloud", "display_name": "JumpCloud (custom)",
+            "issuer": "https://oauth.id.jumpcloud.com/", "client_id": "c", "client_secret": "s",
+            "endpoints": {"authorization_url": "https://oauth.id.jumpcloud.com/oauth2/auth",
+                "token_url": "https://oauth.id.jumpcloud.com/oauth2/token",
+                "jwks_url": "https://oauth.id.jumpcloud.com/.well-known/jwks.json"}}]
+    }))
+    .unwrap();
+    let service = OAuth2Service::new(settings).unwrap().unwrap();
+    let kind: OAuth2ProviderKind = "jumpcloud".parse().unwrap();
+    assert!(service.providers().any(|p| p == kind));
+    assert_eq!(
+        service.provider_descriptors()[0].display_name,
+        "JumpCloud (custom)"
+    );
+}

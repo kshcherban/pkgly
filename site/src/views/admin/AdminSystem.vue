@@ -60,6 +60,7 @@ interface EditableOAuthProvider {
   scopes: string;
   redirect_path: string;
   tenant_id?: string;
+  token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post";
 }
 
 interface EditableGenericProvider extends EditableOAuthProvider {
@@ -90,6 +91,7 @@ interface EditableOAuthConfiguration {
   auto_create_users: boolean;
   google: EditableOAuthProvider;
   microsoft: EditableOAuthProvider;
+  jumpcloud: EditableOAuthProvider;
   generic_providers: EditableGenericProvider[];
   casbin_model: string;
   casbin_policy: string;
@@ -112,6 +114,7 @@ interface OAuth2UpdatePayload {
   auto_create_users: boolean;
   google: OAuth2ProviderUpdatePayload | null;
   microsoft: OAuth2ProviderUpdatePayload | null;
+  jumpcloud: (OAuth2ProviderUpdatePayload & { token_endpoint_auth_method: string }) | null;
   generic_providers: (OAuth2ProviderUpdatePayload & {
     id: string;
     display_name: string;
@@ -141,9 +144,18 @@ const savedGenericProviders = ref<OAuth2GenericProvider[]>([]);
 const oauthInitialSignature = ref(JSON.stringify(oauthForm.value));
 const availableRoles = ref<string[]>([]);
 const roleOptionsId = "pkgly-role-options";
+const JUMPCLOUD_PROVIDER_ID = "jumpcloud";
+// A custom provider with the ID `jumpcloud` (created before JumpCloud became built in)
+// keeps serving that ID, so the built-in JumpCloud card steps aside while it exists.
+const customJumpCloudExists = computed(() =>
+  oauthForm.value.generic_providers.some(
+    (provider) => provider.id.trim() === JUMPCLOUD_PROVIDER_ID,
+  ),
+);
 const mappingProviderOptions = computed(() => [
   { title: "Google", value: "google" },
   { title: "Microsoft", value: "microsoft" },
+  ...(customJumpCloudExists.value ? [] : [{ title: "JumpCloud", value: JUMPCLOUD_PROVIDER_ID }]),
   ...oauthForm.value.generic_providers.map((provider) => ({
     title: provider.display_name || provider.id,
     value: provider.id,
@@ -386,6 +398,21 @@ async function saveOAuthSettings() {
       showError("Microsoft client secret required", "Provide the Microsoft client secret.");
       return;
     }
+    if (oauthForm.value.jumpcloud.enabled && !oauthForm.value.jumpcloud.client_id.trim()) {
+      showError(
+        "JumpCloud client ID required",
+        "Enter a JumpCloud client ID or disable the provider.",
+      );
+      return;
+    }
+    if (
+      oauthForm.value.jumpcloud.enabled &&
+      !oauthForm.value.jumpcloud.secretConfigured &&
+      !oauthForm.value.jumpcloud.client_secret.trim()
+    ) {
+      showError("JumpCloud client secret required", "Provide the JumpCloud client secret.");
+      return;
+    }
   }
 
   if (
@@ -504,6 +531,7 @@ function defaultOAuthForm(): EditableOAuthConfiguration {
     auto_create_users: false,
     google: defaultProvider(),
     microsoft: defaultProvider(),
+    jumpcloud: { ...defaultProvider(), token_endpoint_auth_method: "client_secret_basic" },
     generic_providers: [],
     casbin_model: "",
     casbin_policy: "",
@@ -627,6 +655,16 @@ function toOAuthEditable(settings: OAuth2Configuration): EditableOAuthConfigurat
     form.microsoft.tenant_id = settings.microsoft.tenant_id ?? "";
   }
 
+  if (settings.jumpcloud) {
+    form.jumpcloud.enabled = true;
+    form.jumpcloud.client_id = settings.jumpcloud.client_id;
+    form.jumpcloud.secretConfigured = settings.jumpcloud.client_secret_configured;
+    form.jumpcloud.scopes = settings.jumpcloud.scopes.join(" ");
+    form.jumpcloud.redirect_path = settings.jumpcloud.redirect_path ?? "";
+    form.jumpcloud.token_endpoint_auth_method =
+      settings.jumpcloud.token_endpoint_auth_method ?? "client_secret_basic";
+  }
+
   form.generic_providers = (settings.generic_providers ?? []).map((provider) => ({
     ...defaultGenericProvider(),
     ...provider,
@@ -697,6 +735,18 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
       }
     : null;
 
+  const jumpcloud =
+    settings.jumpcloud.enabled && !customJumpCloudExists.value
+      ? {
+          client_id: settings.jumpcloud.client_id.trim(),
+          client_secret: settings.jumpcloud.client_secret.trim() || null,
+          scopes: sanitizeScopes(settings.jumpcloud.scopes),
+          redirect_path: sanitizeOptional(settings.jumpcloud.redirect_path),
+          token_endpoint_auth_method:
+            settings.jumpcloud.token_endpoint_auth_method ?? "client_secret_basic",
+        }
+      : null;
+
   const filteredMappings: OAuth2GroupRoleMapping[] = settings.group_role_mappings
     .map((mapping) => {
       const roles = mapping.rolesText
@@ -723,6 +773,7 @@ function toOAuthPayload(settings: EditableOAuthConfiguration): OAuth2UpdatePaylo
     auto_create_users: settings.auto_create_users,
     google,
     microsoft,
+    jumpcloud,
     generic_providers: settings.generic_providers.map((provider) => ({
       id: provider.id.trim(),
       display_name: provider.display_name.trim(),
@@ -786,6 +837,7 @@ function defaultGenericProvider(): EditableGenericProvider {
 function addGenericProvider() {
   oauthForm.value.generic_providers.push(defaultGenericProvider());
 }
+
 function removeGenericProvider(rowId: string) {
   const removed = oauthForm.value.generic_providers.find((provider) => provider.rowId === rowId);
   if (removed) {
@@ -1264,6 +1316,78 @@ function removeOidcProvider(id: string) {
           </div>
           <p
             v-if="oauthForm.microsoft.secretConfigured && oauthForm.enabled"
+            class="hint">
+            Secret stored on server. Provide a new value to rotate it.
+          </p>
+        </div>
+
+        <div class="providerSection" data-testid="jumpcloud-section">
+          <header class="providerSection__header">
+            <div class="providerSection__title">
+              <h3>JumpCloud</h3>
+              <SwitchInput
+                id="jumpcloud-enabled"
+                class="providerSection__toggle"
+                v-model="oauthForm.jumpcloud.enabled"
+                :disabled="!oauthForm.enabled || customJumpCloudExists"
+                aria-label="Enable JumpCloud login" />
+            </div>
+          </header>
+          <p
+            v-if="customJumpCloudExists"
+            class="hint"
+            data-testid="jumpcloud-custom-hint">
+            A custom provider below uses the ID jumpcloud. Removing it deletes its group mappings.
+            To switch, record the mappings first, remove the custom provider, then enable this card
+            and re-create the mappings under JumpCloud.
+          </p>
+          <div class="grid">
+            <TextInput
+              id="jumpcloud-client-id"
+              v-model="oauthForm.jumpcloud.client_id"
+              :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+              autocomplete="off">
+              Client ID
+            </TextInput>
+            <PasswordInput
+              id="jumpcloud-client-secret"
+              v-model="oauthForm.jumpcloud.client_secret"
+              :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+              autocomplete="off"
+              placeholder="Leave blank to keep existing"
+              aria-label="JumpCloud client secret">
+              Client secret
+            </PasswordInput>
+            <TextInput
+              id="jumpcloud-scopes"
+              v-model="oauthForm.jumpcloud.scopes"
+              :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+              autocomplete="off">
+              Scopes (space or comma separated)
+            </TextInput>
+            <TextInput
+              id="jumpcloud-redirect"
+              v-model="oauthForm.jumpcloud.redirect_path"
+              :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+              autocomplete="off"
+              placeholder="/api/user/oauth2/callback">
+              Redirect path override (optional)
+            </TextInput>
+            <v-select
+              id="jumpcloud-client-authentication"
+              data-testid="jumpcloud-client-authentication"
+              v-model="oauthForm.jumpcloud.token_endpoint_auth_method"
+              :disabled="!oauthForm.enabled || !oauthForm.jumpcloud.enabled"
+              label="Client authentication"
+              :items="[
+                { title: 'HTTP Basic', value: 'client_secret_basic' },
+                { title: 'Request body', value: 'client_secret_post' },
+              ]"
+              variant="outlined"
+              density="comfortable" />
+          </div>
+          <p
+            v-if="oauthForm.jumpcloud.secretConfigured && oauthForm.enabled"
             class="hint">
             Secret stored on server. Provide a new value to rotate it.
           </p>

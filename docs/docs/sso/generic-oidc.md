@@ -6,6 +6,7 @@ The admin page groups these providers under **OAuth2 Providers → Custom OIDC p
 The separate **Single Sign-On → OIDC / JWT Providers (JWKS)** section validates tokens supplied through headers or cookies.
 Pkgly handles the authorization-code flow, PKCE, nonce validation, and local session creation.
 Provider configuration supplies the issuer, credentials, endpoints, scopes, and login label. Custom providers share the same implementation.
+JumpCloud is built in and listed beside Google and Microsoft Entra ID; see [JumpCloud](#jumpcloud).
 
 ## Configure a provider
 
@@ -63,9 +64,45 @@ IDs accept lowercase letters, digits, hyphens, and underscores, with a maximum o
 IDs must be unique, including disabled providers. Google, Microsoft, and existing Microsoft aliases are reserved.
 The login label can change without changing the ID. Login buttons use configuration order after the built-in providers.
 Use the provider ID in group-to-role mappings.
+The `groups` and `roles` claims may be lists, single strings, or JSON-array or comma-separated strings;
+see [Group and role claim formats](./oauth-accounts.md#group-and-role-claim-formats).
 Select **Add mapping** above the mapping cards. Each card has its own **Remove** button.
 Disabled providers retain their configuration. You can disable all custom providers and keep password login available.
 Removing a custom provider also removes its role mappings in the editor. The API rejects mappings for unknown custom provider IDs.
+
+## JumpCloud {#jumpcloud}
+
+JumpCloud has its own card beside Google and Microsoft Entra ID under **OAuth2 Providers**, a **JumpCloud** login button, and a **JumpCloud** entry in the group-mapping provider list.
+Create a Custom OIDC application in JumpCloud with the Pkgly callback URI and the Authorization Code grant, then enter its client ID and secret.
+Pkgly fixes the issuer (`https://oauth.id.jumpcloud.com/`, including the trailing slash) and endpoints, so no discovery request is needed.
+Scopes default to `openid profile email`. JumpCloud lists no `groups` scope, so enable the groups attribute in the application's attribute mapping instead.
+Set **Client authentication** to match the JumpCloud application. Pkgly defaults to HTTP Basic (`client_secret_basic`).
+Menu names follow the JumpCloud console at the time of writing and may differ in your tenant.
+
+```toml
+[security.oauth2.jumpcloud]
+client_id = "<client id>"
+client_secret = "<supply securely>"
+scopes = ["openid", "profile", "email"]
+token_endpoint_auth_method = "client_secret_basic"   # or "client_secret_post"
+# redirect_path = "/api/user/oauth2/callback"
+
+[[security.oauth2.group_role_mappings]]
+provider = "jumpcloud"
+group = "engineering-all"
+roles = ["viewer"]
+```
+
+The `/api/security/oauth2` API uses a `jumpcloud` object with the same fields, like `google` and `microsoft`. Responses report `client_secret_configured` instead of the secret.
+JumpCloud sign-in runs on the generic OIDC implementation described below under the provider ID `jumpcloud`, so it gets nonce validation and the same account rules.
+
+**Existing custom providers with the ID `jumpcloud` keep working unchanged.**
+Pkgly does not allow the built-in JumpCloud provider and a custom provider with the ID `jumpcloud` together, because they would share one ID.
+While the custom provider exists, the admin page disables the built-in card, and the API rejects a request that enables both.
+
+**Before switching, record each group and its assigned roles.** Removing the custom provider in the admin UI deletes its group mappings.
+Remove the custom provider, enable the **JumpCloud** card, and enter the same client ID and secret.
+Under **Group to role mappings**, select **JumpCloud** and re-create each mapping before saving.
 
 ## Supported provider options
 

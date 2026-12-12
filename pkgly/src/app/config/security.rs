@@ -164,6 +164,9 @@ pub struct OAuth2Settings {
     pub google: Option<OAuth2GoogleConfig>,
     /// Microsoft Entra ID (Azure AD) OAuth2/OpenID Connect configuration.
     pub microsoft: Option<OAuth2MicrosoftConfig>,
+    /// JumpCloud OIDC configuration. Served by the generic OIDC implementation under the
+    /// stable provider ID `jumpcloud`, so it cannot coexist with a custom provider of that ID.
+    pub jumpcloud: Option<OAuth2JumpCloudConfig>,
     /// Configurable OIDC providers, independent of provider vendors.
     pub generic_providers: Vec<OAuth2GenericConfig>,
     /// Optional Casbin configuration for RBAC policy enforcement.
@@ -182,6 +185,7 @@ impl Default for OAuth2Settings {
             auto_create_users: false,
             google: None,
             microsoft: None,
+            jumpcloud: None,
             generic_providers: Vec::new(),
             casbin: Some(OAuth2CasbinConfig::default()),
             group_role_mappings: Vec::new(),
@@ -281,6 +285,75 @@ impl Default for OAuth2MicrosoftConfig {
                 "email".to_string(),
             ],
             redirect_path: None,
+        }
+    }
+}
+
+/// Provider ID, login route segment, and role-mapping key used for JumpCloud.
+pub const JUMPCLOUD_PROVIDER_ID: &str = "jumpcloud";
+/// JumpCloud's exact OIDC issuer. The trailing slash is part of the identifier.
+pub const JUMPCLOUD_ISSUER: &str = "https://oauth.id.jumpcloud.com/";
+
+#[derive(Debug, Deserialize, Serialize, Clone, ToSchema)]
+#[serde(default)]
+pub struct OAuth2JumpCloudConfig {
+    /// OAuth2 client identifier of the JumpCloud custom OIDC application.
+    pub client_id: String,
+    /// OAuth2 client secret of the JumpCloud custom OIDC application.
+    pub client_secret: String,
+    /// Scopes requested during authorization. JumpCloud lists no `groups` scope;
+    /// groups come from the application's attribute mapping.
+    pub scopes: Vec<String>,
+    /// Optional explicit redirect path override.
+    pub redirect_path: Option<String>,
+    /// Must match the application's client authentication type:
+    /// `client_secret_basic` (Pkgly default) or `client_secret_post`.
+    pub token_endpoint_auth_method: String,
+}
+
+impl Default for OAuth2JumpCloudConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            scopes: vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ],
+            redirect_path: None,
+            token_endpoint_auth_method: "client_secret_basic".to_string(),
+        }
+    }
+}
+
+impl OAuth2JumpCloudConfig {
+    /// Whether both credentials are present. Incomplete configs are not registered,
+    /// matching the behavior of the Google and Microsoft providers.
+    pub fn has_credentials(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty()
+    }
+
+    /// Express this configuration as the generic OIDC provider that serves it.
+    /// Endpoints are JumpCloud's published ones, so no discovery request is needed.
+    pub fn to_generic(&self) -> OAuth2GenericConfig {
+        OAuth2GenericConfig {
+            id: JUMPCLOUD_PROVIDER_ID.to_string(),
+            display_name: "JumpCloud".to_string(),
+            enabled: true,
+            issuer: JUMPCLOUD_ISSUER.to_string(),
+            client_id: self.client_id.clone(),
+            trusted_audiences: Vec::new(),
+            client_secret: self.client_secret.clone(),
+            scopes: self.scopes.clone(),
+            redirect_path: self.redirect_path.clone(),
+            endpoints: Some(OAuth2GenericEndpoints {
+                authorization_url: "https://oauth.id.jumpcloud.com/oauth2/auth".to_string(),
+                token_url: "https://oauth.id.jumpcloud.com/oauth2/token".to_string(),
+                jwks_url: "https://oauth.id.jumpcloud.com/.well-known/jwks.json".to_string(),
+            }),
+            token_endpoint_auth_method: self.token_endpoint_auth_method.clone(),
+            id_token_signing_alg: "RS256".to_string(),
         }
     }
 }
@@ -528,18 +601,42 @@ impl OAuth2Settings {
         let mut ids = std::collections::HashSet::new();
         for provider in &self.generic_providers {
             provider.validate()?;
-            if !ids.insert(&provider.id) {
+            if !ids.insert(provider.id.as_str()) {
                 return Err("Duplicate OIDC provider ID".into());
             }
         }
+        if let Some(jumpcloud) = &self.jumpcloud {
+            if ids.contains(JUMPCLOUD_PROVIDER_ID) {
+                return Err(
+                    "A custom OIDC provider with ID 'jumpcloud' already exists; edit or remove it instead of enabling the built-in JumpCloud provider"
+                        .into(),
+                );
+            }
+            if jumpcloud.has_credentials() {
+                jumpcloud.to_generic().validate()?;
+            }
+            ids.insert(JUMPCLOUD_PROVIDER_ID);
+        }
         for mapping in &self.group_role_mappings {
             if let OAuth2ProviderKind::Custom(id) = &mapping.provider {
-                if !ids.contains(id) {
+                if !ids.contains(id.as_str()) {
                     return Err("OIDC role mapping references an unknown provider".into());
                 }
             }
         }
         Ok(())
+    }
+
+    /// Every provider served by the generic OIDC implementation, in login order:
+    /// the built-in JumpCloud provider (when configured with credentials) first,
+    /// then the custom providers in configuration order.
+    pub fn effective_generic_providers(&self) -> Vec<OAuth2GenericConfig> {
+        self.jumpcloud
+            .iter()
+            .filter(|cfg| cfg.has_credentials())
+            .map(OAuth2JumpCloudConfig::to_generic)
+            .chain(self.generic_providers.iter().cloned())
+            .collect()
     }
 }
 

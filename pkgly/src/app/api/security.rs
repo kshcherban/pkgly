@@ -15,8 +15,8 @@ use crate::{
         authentication::{Authentication, OnlySessionAllowedAuthentication},
         config::{
             OAuth2CasbinConfig, OAuth2GenericConfig, OAuth2GenericEndpoints, OAuth2GoogleConfig,
-            OAuth2GroupRoleMapping, OAuth2MicrosoftConfig, OAuth2Settings, OidcProviderConfig,
-            PasswordRules, SsoSettings, TokenSource, validate_oidc_issuer,
+            OAuth2GroupRoleMapping, OAuth2JumpCloudConfig, OAuth2MicrosoftConfig, OAuth2Settings,
+            OidcProviderConfig, PasswordRules, SsoSettings, TokenSource, validate_oidc_issuer,
         },
     },
     error::InternalError,
@@ -66,6 +66,16 @@ struct OAuth2ProviderSettingsResponse {
     client_secret_configured: bool,
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+struct OAuth2JumpCloudSettingsResponse {
+    client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_path: Option<String>,
+    scopes: Vec<String>,
+    token_endpoint_auth_method: String,
+    client_secret_configured: bool,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 struct OidcDiscoveryRequest {
     issuer: String,
@@ -108,6 +118,8 @@ struct OAuth2SettingsResponse {
     google: Option<OAuth2ProviderSettingsResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     microsoft: Option<OAuth2ProviderSettingsResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jumpcloud: Option<OAuth2JumpCloudSettingsResponse>,
     generic_providers: Vec<GenericProviderResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     casbin: Option<OAuth2CasbinConfig>,
@@ -142,6 +154,20 @@ struct OAuth2MicrosoftSettingsRequest {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+struct OAuth2JumpCloudSettingsRequest {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    redirect_path: Option<String>,
+    /// `client_secret_basic` (default) or `client_secret_post`.
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct OAuth2SettingsRequest {
     enabled: bool,
     login_path: String,
@@ -153,6 +179,8 @@ pub struct OAuth2SettingsRequest {
     google: Option<OAuth2ProviderSettingsRequest>,
     #[serde(default)]
     microsoft: Option<OAuth2MicrosoftSettingsRequest>,
+    #[serde(default)]
+    jumpcloud: Option<OAuth2JumpCloudSettingsRequest>,
     #[serde(default)]
     generic_providers: Option<Vec<GenericProviderRequest>>,
     #[serde(default)]
@@ -278,6 +306,16 @@ fn build_oauth2_response(settings: &OAuth2Settings) -> OAuth2SettingsResponse {
             scopes: cfg.scopes.clone(),
             client_secret_configured: !cfg.client_secret.is_empty(),
         });
+    let jumpcloud = settings
+        .jumpcloud
+        .as_ref()
+        .map(|cfg| OAuth2JumpCloudSettingsResponse {
+            client_id: cfg.client_id.clone(),
+            redirect_path: cfg.redirect_path.clone(),
+            scopes: cfg.scopes.clone(),
+            token_endpoint_auth_method: cfg.token_endpoint_auth_method.clone(),
+            client_secret_configured: !cfg.client_secret.is_empty(),
+        });
 
     let generic_providers = settings
         .generic_providers
@@ -293,6 +331,7 @@ fn build_oauth2_response(settings: &OAuth2Settings) -> OAuth2SettingsResponse {
         auto_create_users: settings.auto_create_users,
         google,
         microsoft,
+        jumpcloud,
         generic_providers,
         casbin: settings.casbin.clone(),
         group_role_mappings: settings.group_role_mappings.clone(),
@@ -316,6 +355,10 @@ fn merge_oauth2_settings(
     let microsoft = merge_microsoft_settings(
         current.and_then(|cfg| cfg.microsoft.as_ref()),
         request.microsoft,
+    )?;
+    let jumpcloud = merge_jumpcloud_settings(
+        current.and_then(|cfg| cfg.jumpcloud.as_ref()),
+        request.jumpcloud,
     )?;
 
     let mut casbin = match request.casbin {
@@ -365,6 +408,7 @@ fn merge_oauth2_settings(
         auto_create_users: request.auto_create_users,
         google,
         microsoft,
+        jumpcloud,
         generic_providers: merge_generic_settings(current, request.generic_providers)?,
         casbin,
         group_role_mappings,
@@ -522,6 +566,42 @@ fn merge_microsoft_settings(
         tenant_id: sanitize_optional(req.tenant_id),
         scopes: sanitize_scopes(req.scopes),
         redirect_path: sanitize_optional(req.redirect_path),
+    }))
+}
+
+fn merge_jumpcloud_settings(
+    current: Option<&OAuth2JumpCloudConfig>,
+    request: Option<OAuth2JumpCloudSettingsRequest>,
+) -> Result<Option<OAuth2JumpCloudConfig>, String> {
+    let Some(req) = request else {
+        return Ok(None);
+    };
+
+    let client_id = req.client_id.trim();
+    if client_id.is_empty() {
+        return Err("JumpCloud client ID is required".into());
+    }
+
+    let secret = match req.client_secret {
+        Some(secret) => {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() {
+                return Err("JumpCloud client secret cannot be empty".into());
+            }
+            trimmed.to_string()
+        }
+        None => current
+            .map(|cfg| cfg.client_secret.clone())
+            .ok_or_else(|| "Provide a JumpCloud client secret".to_string())?,
+    };
+
+    Ok(Some(OAuth2JumpCloudConfig {
+        client_id: client_id.to_string(),
+        client_secret: secret,
+        scopes: sanitize_scopes(req.scopes),
+        redirect_path: sanitize_optional(req.redirect_path),
+        token_endpoint_auth_method: sanitize_optional(req.token_endpoint_auth_method)
+            .unwrap_or_else(|| OAuth2JumpCloudConfig::default().token_endpoint_auth_method),
     }))
 }
 

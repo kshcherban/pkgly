@@ -124,6 +124,22 @@ describe("LoginView", () => {
     expect(wrapper.get("#login-username").exists()).toBe(true);
   });
 
+  it("lists JumpCloud like the other built-in providers, with and without a label", async () => {
+    mockSiteInfo.oauth2 = {
+      providers: [
+        { provider: "google", display_name: "Google" },
+        { provider: "jumpcloud", display_name: "JumpCloud" },
+      ],
+    };
+    let wrapper = await mountLogin();
+    expect(wrapper.text()).toContain("Sign in with Google");
+    expect(wrapper.text()).toContain("Sign in with JumpCloud");
+
+    mockSiteInfo.oauth2 = { providers: [{ provider: "jumpcloud", display_name: "" }] };
+    wrapper = await mountLogin();
+    expect(wrapper.text()).toContain("Sign in with JumpCloud");
+  });
+
   it("shows the inline login error without triggering a global alert on 401", async () => {
     httpPost.mockRejectedValueOnce({
       response: {

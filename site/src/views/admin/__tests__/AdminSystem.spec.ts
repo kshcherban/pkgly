@@ -340,6 +340,155 @@ describe("AdminSystem.vue", () => {
     expect(httpPut).not.toHaveBeenCalled();
   });
 
+  it("offers built-in JumpCloud next to Google and Microsoft and saves it", async () => {
+    httpPut.mockResolvedValue({});
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="add-jumpcloud-provider"]').exists()).toBe(false);
+    const section = wrapper.get('[data-testid="jumpcloud-section"]');
+    expect(section.text()).toContain("JumpCloud");
+    await wrapper.get("#oauth-enabled").setValue(true);
+    await wrapper.get("#jumpcloud-enabled").setValue(true);
+    await wrapper.get("#jumpcloud-client-id").setValue(" jc-client ");
+    await wrapper.get("#jumpcloud-client-secret").setValue("jc-secret");
+    expect(
+      wrapper.get<HTMLInputElement>("#jumpcloud-scopes").element.value,
+    ).toBe("openid profile email");
+    expect(wrapper.get<HTMLSelectElement>("#jumpcloud-client-authentication").element.value).toBe(
+      "client_secret_basic",
+    );
+    const addMapping = wrapper.findAll("button").find((button) => button.text() === "Add mapping")!;
+    await addMapping.trigger("click");
+    expect(wrapper.getComponent('[data-testid="mapping-provider"]').props("items")).toEqual([
+      { title: "Google", value: "google" },
+      { title: "Microsoft", value: "microsoft" },
+      { title: "JumpCloud", value: "jumpcloud" },
+    ]);
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        jumpcloud: {
+          client_id: "jc-client",
+          client_secret: "jc-secret",
+          scopes: ["openid", "profile", "email"],
+          redirect_path: null,
+          token_endpoint_auth_method: "client_secret_basic",
+        },
+        generic_providers: [],
+      }),
+    );
+  });
+
+  it("requires a JumpCloud client ID and secret when enabled", async () => {
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    await wrapper.get("#oauth-enabled").setValue(true);
+    await wrapper.get("#jumpcloud-enabled").setValue(true);
+    await wrapper.get("form.oauthForm").trigger("submit");
+    expect(wrapper.text()).toContain("JumpCloud client ID required");
+    await wrapper.get("#jumpcloud-client-id").setValue("jc-client");
+    await wrapper.get("form.oauthForm").trigger("submit");
+    expect(wrapper.text()).toContain("JumpCloud client secret required");
+    expect(httpPut).not.toHaveBeenCalled();
+  });
+
+  it("loads saved JumpCloud settings and keeps the stored secret on save", async () => {
+    const originalGet = httpGet.getMockImplementation()!;
+    httpGet.mockImplementation(async (url: string) => {
+      const response = await originalGet(url);
+      if (url === "/api/security/oauth2") {
+        response.data.enabled = true;
+        response.data.jumpcloud = {
+          client_id: "jc-client",
+          scopes: ["openid", "profile", "email"],
+          redirect_path: null,
+          token_endpoint_auth_method: "client_secret_post",
+          client_secret_configured: true,
+        };
+        response.data.group_role_mappings = [
+          { provider: "jumpcloud", group: "pkgly-users", roles: ["read"] },
+        ];
+      }
+      return response;
+    });
+    httpPut.mockResolvedValue({});
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>("#jumpcloud-enabled").element.checked).toBe(true);
+    expect(wrapper.get<HTMLInputElement>("#jumpcloud-client-id").element.value).toBe("jc-client");
+    expect(wrapper.get<HTMLSelectElement>("#jumpcloud-client-authentication").element.value).toBe(
+      "client_secret_post",
+    );
+    expect(wrapper.getComponent('[data-testid="mapping-provider"]').props("modelValue")).toBe(
+      "jumpcloud",
+    );
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        jumpcloud: expect.objectContaining({
+          client_id: "jc-client",
+          client_secret: null,
+          token_endpoint_auth_method: "client_secret_post",
+        }),
+        group_role_mappings: [{ provider: "jumpcloud", group: "pkgly-users", roles: ["read"] }],
+      }),
+    );
+  });
+
+  it("keeps an existing custom jumpcloud provider and its mappings working", async () => {
+    const originalGet = httpGet.getMockImplementation()!;
+    httpGet.mockImplementation(async (url: string) => {
+      const response = await originalGet(url);
+      if (url === "/api/security/oauth2") {
+        response.data.enabled = true;
+        response.data.generic_providers = [
+          {
+            ...zitadelProvider([]),
+            id: "jumpcloud",
+            display_name: "Our JumpCloud",
+            issuer: "https://oauth.id.jumpcloud.com/",
+          },
+        ];
+        response.data.group_role_mappings = [
+          { provider: "jumpcloud", group: "pkgly-users", roles: ["read"] },
+        ];
+      }
+      return response;
+    });
+    httpPut.mockResolvedValue({});
+    const module = await import("@/views/admin/AdminSystem.vue");
+    const wrapper = mount(module.default, { global: { stubs } });
+    await flushPromises();
+    // The built-in card steps aside and the mapping list has no duplicate `jumpcloud` entry.
+    expect(wrapper.get("#jumpcloud-enabled").attributes("disabled")).toBeDefined();
+    const hint = wrapper.get('[data-testid="jumpcloud-custom-hint"]').text();
+    expect(hint).toContain("Removing it deletes its group mappings.");
+    expect(hint).toContain("re-create the mappings under JumpCloud");
+    const provider = wrapper.getComponent('[data-testid="mapping-provider"]');
+    expect(provider.props("items")).toEqual([
+      { title: "Google", value: "google" },
+      { title: "Microsoft", value: "microsoft" },
+      { title: "Our JumpCloud", value: "jumpcloud" },
+    ]);
+    await wrapper.get("form.oauthForm").trigger("submit");
+    await flushPromises();
+    expect(httpPut).toHaveBeenLastCalledWith(
+      "/api/security/oauth2",
+      expect.objectContaining({
+        jumpcloud: null,
+        generic_providers: [expect.objectContaining({ id: "jumpcloud" })],
+        group_role_mappings: [{ provider: "jumpcloud", group: "pkgly-users", roles: ["read"] }],
+      }),
+    );
+  });
+
   it("places the full-width primary add action above custom provider cards", async () => {
     const module = await import("@/views/admin/AdminSystem.vue");
     const wrapper = mount(module.default, { global: { stubs } });
@@ -439,6 +588,7 @@ describe("AdminSystem.vue", () => {
     expect(provider.props("items")).toEqual([
       { title: "Google", value: "google" },
       { title: "Microsoft", value: "microsoft" },
+      { title: "JumpCloud", value: "jumpcloud" },
       { title: "Updated label", value: "partner-login" },
     ]);
     await provider.get("select").setValue("google");
