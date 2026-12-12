@@ -16,10 +16,20 @@ back to building the PR checkout. That build imports the upstream GHCR
 `buildcache-amd64` and uses the same `CARGO_INCREMENTAL=0` setting as main.
 Main exports the per-architecture caches. PRs only read them.
 
-The cargo-chef dependency layer is exported with `mode=max`. BuildKit's mutable
-cache mounts, including the final Rust compilation's target directories, are not
-persisted by this exporter. A cache hit on the dependency layer avoids rebuilding
-unchanged dependencies; it does not preserve all incremental compiler state.
+Main exports the cargo-chef dependency layer and the `rust-libs` stage with
+`mode=max`. Releases read the same per-architecture cache without overwriting it.
+The first main build populates the library cache. A cold build compiles it locally
+on the runner.
+
+The `rust-libs` stage builds the library targets from `crates/` before copying
+the release manifests, server source and frontend bundle. Its compiled artifacts
+and Cargo fingerprints seed the final build's target directories. Changes under
+`crates/` or to the dependency recipe invalidate this layer. Mutable Cargo
+registry and Git mounts remain local to the builder.
+
+Only `pkgly` and `pkgly-cli` follow the workspace release version. Maintain the
+versions of `nr-core`, `nr-storage`, `nr-api` and `nr-macros` in their own
+manifests and update their lockfile entries when changing those versions.
 
 ## Image publishing
 

@@ -227,26 +227,25 @@ def update_cargo_toml(path: Path, version: str) -> None:
 
 def update_cargo_lock(path: Path, version: str) -> None:
     blocks = re.split(r"(?m)(?=^\[\[package\]\]$)", path.read_text(encoding="utf-8"))
-    replaced = 0
+    remaining = {"pkgly", "pkgly-cli"}
 
     for index, block in enumerate(blocks):
-        if not block.startswith("[[package]]"):
-            continue
-        if re.search(r"(?m)^source = ", block):
+        name = re.search(r'(?m)^name = "([^"]+)"$', block)
+        if not name or name[1] not in remaining or re.search(r"(?m)^source = ", block):
             continue
 
         updated, count = re.subn(
-            r'(?m)^(version = ")[^"]*(")$',
-            lambda match: f"{match.group(1)}{version}{match.group(2)}",
+            r'(?m)^version = "[^"]*"$',
+            f'version = "{version}"',
             block,
             count=1,
         )
         if count:
             blocks[index] = updated
-            replaced += 1
+            remaining.remove(name[1])
 
-    if replaced == 0:
-        fail(f"could not find any workspace package versions in {path}")
+    if remaining:
+        fail(f"missing package versions in {path}: {', '.join(sorted(remaining))}")
 
     path.write_text("".join(blocks), encoding="utf-8")
 

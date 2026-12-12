@@ -75,7 +75,8 @@ jobs:
             CARGO_INCREMENTAL=0
             PKGLY_COMMIT_ID=${{ env.COMMIT_SHA }}
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max
+          # Only main refreshes the shared cache. Releases can build older tags.
+          cache-to: ${{ !inputs.commit_sha && format('type=registry,ref={0}:buildcache-{1},mode=max', env.IMAGE_NAME, matrix.arch) || '' }}
 
       - name: Extract Linux release binaries
         if: inputs.commit_sha != ''
