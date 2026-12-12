@@ -13,6 +13,9 @@ and always run the full workspace tests. Caches saved by a PR are scoped to
 that PR. Both jobs disable incremental compilation and test debug information
 to reduce artifact size. Backtraces may have less source detail.
 
+The `v1-rust` cache prefix separates test and macOS CLI caches from older
+entries missing Cargo V2 fingerprints for packages with hyphenated names.
+
 To diagnose recompilation, rerun the Cargo job once after its first run saves
 the cache. Attempt 2 enables Cargo fingerprint logging. Check the cache restore
 step for a hit and the test step for stale files or missing fingerprints.
