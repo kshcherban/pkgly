@@ -121,6 +121,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.test-runner
+      additional_contexts:
+        maven-fixture: ../fixtures/maven/simple-lib
     depends_on:
       db-seeder:
         condition: service_completed_successfully

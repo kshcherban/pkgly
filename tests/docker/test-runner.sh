@@ -1,6 +1,6 @@
 #!/bin/bash
 # ABOUTME: Verifies the integration image runs its package tools on Debian Trixie.
-# ABOUTME: Exercises Python packaging and Java discovery before repository E2E suites run.
+# ABOUTME: Exercises Python packaging, Java discovery and offline Maven builds.
 set -euo pipefail
 
 source /etc/os-release
@@ -28,6 +28,10 @@ for command in "${commands[@]}"; do
         exit 1
     fi
 done
+
+cp -r /fixtures/maven/simple-lib "$workspace/simple-lib"
+mvn -B -ntp -o -q -f "$workspace/simple-lib/pom.xml" clean package \
+    org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve
 
 cp -r /fixtures/python/test-pkg "$workspace/python-package"
 cd "$workspace/python-package"

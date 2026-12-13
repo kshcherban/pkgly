@@ -85,7 +85,7 @@ jobs:
             echo "pkgly=true" >> "$GITHUB_OUTPUT"
           fi
 
-          runner="$image:test-runner-$(git rev-parse HEAD:tests/docker)"
+          runner="$image:$(bash scripts/ci/runner-tag.sh)"
           if docker pull "$runner"; then
             docker tag "$runner" pkgly-test-runner:ci
             echo "runner=true" >> "$GITHUB_OUTPUT"
@@ -102,16 +102,22 @@ jobs:
           load: true
           pull: true
           build-args: CARGO_INCREMENTAL=0
-          cache-from: type=registry,ref=ghcr.io/kshcherban/pkgly:buildcache-amd64
+          cache-from: |
+            type=gha,scope=pkgly-pr-amd64
+            type=registry,ref=ghcr.io/kshcherban/pkgly:buildcache-amd64
+          cache-to: type=gha,scope=pkgly-pr-amd64,mode=max,ignore-error=true
       - name: Build integration test runner
         if: steps.images.outputs.runner != 'true'
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: ./tests/docker
+          build-contexts: maven-fixture=./tests/fixtures/maven/simple-lib
           file: ./tests/docker/Dockerfile.test-runner
           tags: pkgly-test-runner:ci
           load: true
           pull: true
+          cache-from: type=gha,scope=test-runner-pr-amd64
+          cache-to: type=gha,scope=test-runner-pr-amd64,mode=min,ignore-error=true
       - name: Check test-runner tools
         run: |
           docker run --rm \

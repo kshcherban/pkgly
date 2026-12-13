@@ -33,6 +33,12 @@ back to building the PR checkout. That build imports the upstream GHCR
 `buildcache-amd64` and uses the same `CARGO_INCREMENTAL=0` setting as main.
 Main exports the per-architecture caches. PRs only read them.
 
+Each PR also saves its own BuildKit cache in GitHub Actions. The
+`pkgly-pr-amd64` scope includes intermediate stages so a rerun can reuse a
+dependency recipe that main hasn't built yet. A fallback runner build uses
+the separate `test-runner-pr-amd64` scope. A failed cache export does not
+fail the tests. The first build pays the cost of uploading the layers.
+
 Main exports the cargo-chef dependency layer and the `rust-libs` stage with
 `mode=max`. Releases read the same per-architecture cache without overwriting it.
 The first main build populates the library cache. A cold build compiles it locally
@@ -64,19 +70,24 @@ the SHA-named binaries. Only releases run the native macOS CLI build.
 
 On main, the `Test runner cache` workflow builds the amd64 runner, checks its
 package tools, and publishes the tested image to the repository's GHCR package.
-Its tag is `test-runner-<git-tree-id>`, where the tree is the complete
-`tests/docker/` build context. PRs compute the tag from their own checkout.
+Both workflows use `scripts/ci/runner-tag.sh` to hash the `tests/docker/`
+Git tree ID and the Maven fixture POM's blob ID into the runner tag.
 An unpublished context or failed pull triggers a local build of that checkout.
 
-Changes to the context, the Python smoke fixture, or the publisher workflow
-trigger publication. The weekly rebuild refreshes upstream packages under the
-same tag after smoke checks pass. Maintainers can also run the publisher
-manually on main.
+Changes to either build input, the tag script, the Python smoke fixture, or
+the publisher workflow trigger publication. The weekly rebuild refreshes
+upstream packages under the same tag after smoke checks pass. Maintainers
+can also run the publisher manually on main.
 
 The runner installs Java 21 and uses Debian's Docker and .NET package feeds.
 Python packaging commands run through `/opt/python`, a virtual environment that
 can access Debian's setuptools and wheel packages without modifying the managed
 system Python environment.
+
+The runner preloads Maven plugins using the fixture POM. The smoke check and
+integration suite package the Java fixture offline. Deployments, consumer
+resolution and upstream proxy checks still use real repositories. A cold
+runner build and the upstream proxy check still require Maven Central.
 
 The repository tests use a surviving Maven artifact for the unauthenticated
 upload check, credentials when reading metadata from the authenticated NPM
