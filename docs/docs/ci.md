@@ -4,11 +4,28 @@ PR integration checks use read-only access to published images and run the full
 suite against the checked-out scripts and fixtures. Pushing another commit
 cancels the superseded checks for that PR.
 
+## Cargo tests
+
+Pushes to `main` that change Rust manifests, the lockfile, toolchain settings,
+Cargo configuration or the PR workflow warm the `workspace-tests` cache with
+`cargo test --workspace --no-run` on a cache miss. PRs can restore that cache
+and always run the full workspace tests. Caches saved by a PR are scoped to
+that PR. Both jobs disable incremental compilation and test debug information
+to reduce artifact size. Backtraces may have less source detail.
+
+The `v1-rust` cache prefix separates test and macOS CLI caches from older
+entries missing Cargo V2 fingerprints for packages with hyphenated names.
+
+To diagnose recompilation, rerun the Cargo job once after its first run saves
+the cache. Attempt 2 enables Cargo fingerprint logging. Check the cache restore
+step for a hit and the test step for stale files or missing fingerprints.
+
 ## Pkgly image
 
-For changes confined to `charts/`, `docs/`, and `tests/`, CI pulls the
+For changes confined to `charts/`, `docs/`, `tests/`, `.github/`, `scripts/ci/`
+and the root `README.md`, CI pulls the
 application image tagged with the exact PR base SHA and uses it as `pkgly:test`.
-These directories are outside the application's build inputs. Update the
+These paths are outside the application's build inputs. Update the
 allowlist in `scripts/ci/base-image.sh` if the Dockerfile starts consuming them.
 
 Any other changed path, unavailable base commit, or failed image pull falls
@@ -16,10 +33,26 @@ back to building the PR checkout. That build imports the upstream GHCR
 `buildcache-amd64` and uses the same `CARGO_INCREMENTAL=0` setting as main.
 Main exports the per-architecture caches. PRs only read them.
 
-The cargo-chef dependency layer is exported with `mode=max`. BuildKit's mutable
-cache mounts, including the final Rust compilation's target directories, are not
-persisted by this exporter. A cache hit on the dependency layer avoids rebuilding
-unchanged dependencies; it does not preserve all incremental compiler state.
+Each PR also saves its own BuildKit cache in GitHub Actions. The
+`pkgly-pr-amd64` scope includes intermediate stages so a rerun can reuse a
+dependency recipe that main hasn't built yet. A fallback runner build uses
+the separate `test-runner-pr-amd64` scope. A failed cache export does not
+fail the tests. The first build pays the cost of uploading the layers.
+
+Main exports the cargo-chef dependency layer and the `rust-libs` stage with
+`mode=max`. Releases read the same per-architecture cache without overwriting it.
+The first main build populates the library cache. A cold build compiles it locally
+on the runner.
+
+The `rust-libs` stage builds the library targets from `crates/` before copying
+the release manifests, server source and frontend bundle. Its compiled artifacts
+and Cargo fingerprints seed the final build's target directories. Changes under
+`crates/` or to the dependency recipe invalidate this layer. Mutable Cargo
+registry and Git mounts remain local to the builder.
+
+Only `pkgly` and `pkgly-cli` follow the workspace release version. Maintain the
+versions of `nr-core`, `nr-storage`, `nr-api` and `nr-macros` in their own
+manifests and update their lockfile entries when changing those versions.
 
 ## Image publishing
 
@@ -37,19 +70,24 @@ the SHA-named binaries. Only releases run the native macOS CLI build.
 
 On main, the `Test runner cache` workflow builds the amd64 runner, checks its
 package tools, and publishes the tested image to the repository's GHCR package.
-Its tag is `test-runner-<git-tree-id>`, where the tree is the complete
-`tests/docker/` build context. PRs compute the tag from their own checkout.
+Both workflows use `scripts/ci/runner-tag.sh` to hash the `tests/docker/`
+Git tree ID and the Maven fixture POM's blob ID into the runner tag.
 An unpublished context or failed pull triggers a local build of that checkout.
 
-Changes to the context, the Python smoke fixture, or the publisher workflow
-trigger publication. The weekly rebuild refreshes upstream packages under the
-same tag after smoke checks pass. Maintainers can also run the publisher
-manually on main.
+Changes to either build input, the tag script, the Python smoke fixture, or
+the publisher workflow trigger publication. The weekly rebuild refreshes
+upstream packages under the same tag after smoke checks pass. Maintainers
+can also run the publisher manually on main.
 
 The runner installs Java 21 and uses Debian's Docker and .NET package feeds.
 Python packaging commands run through `/opt/python`, a virtual environment that
 can access Debian's setuptools and wheel packages without modifying the managed
 system Python environment.
+
+The runner preloads Maven plugins using the fixture POM. The smoke check and
+integration suite package the Java fixture offline. Deployments, consumer
+resolution and upstream proxy checks still use real repositories. A cold
+runner build and the upstream proxy check still require Maven Central.
 
 The repository tests use a surviving Maven artifact for the unauthenticated
 upload check, credentials when reading metadata from the authenticated NPM

@@ -8,6 +8,8 @@ on:
       - main
     paths:
       - tests/docker/**
+      - tests/fixtures/maven/simple-lib/pom.xml
+      - scripts/ci/runner-tag.sh
       - tests/fixtures/python/**
       - .github/workflows/test-runner-cache.yml
   schedule:
@@ -34,6 +36,7 @@ jobs:
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: ./tests/docker
+          build-contexts: maven-fixture=./tests/fixtures/maven/simple-lib
           file: ./tests/docker/Dockerfile.test-runner
           tags: pkgly-test-runner:ci
           load: true
@@ -53,6 +56,6 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish tested image
         run: |
-          runner="ghcr.io/${GITHUB_REPOSITORY,,}:test-runner-$(git rev-parse HEAD:tests/docker)"
+          runner="ghcr.io/${GITHUB_REPOSITORY,,}:$(bash scripts/ci/runner-tag.sh)"
           docker tag pkgly-test-runner:ci "$runner"
           docker push "$runner"

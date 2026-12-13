@@ -135,9 +135,18 @@ The test environment consists of three Docker containers:
 
 ### CI image checks
 
-PR builds import the published Pkgly amd64 cache from GHCR. The `Test runner cache`
-workflow populates the runner's GitHub Actions cache on `main`, where all PRs can
-restore it, and refreshes the tools every Monday.
+PR builds import the published Pkgly amd64 cache from GHCR and reuse Docker
+layers saved on the same PR. The `Test runner cache` workflow publishes the
+runner to GHCR on `main` and refreshes the tools every Monday.
+
+Compose supplies the Maven fixture as a named build context. To build the runner
+directly from the repository root, use
+
+```bash
+docker buildx build --load -t pkgly-test-runner:ci \
+  --build-context maven-fixture=./tests/fixtures/maven/simple-lib \
+  -f tests/docker/Dockerfile.test-runner tests/docker
+```
 
 After building `pkgly-test-runner:ci`, run the image checks before the repository
 suites:

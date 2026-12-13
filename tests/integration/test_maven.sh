@@ -27,7 +27,7 @@ cd "$WORKSPACE"
 
 if cp -r "$FIXTURE_DIR" "$WORKSPACE/simple-lib"; then
     cd "$WORKSPACE/simple-lib"
-    if run_cmd mvn clean package -q; then
+    if run_cmd mvn -o clean package -q; then
         pass
     else
         fail "Failed to build Maven artifact"
@@ -122,7 +122,7 @@ print_test "Deploy second version (${VERSION_2}) using mvn"
 # Update POM version
 sed -i "s/${VERSION_1}/${VERSION_2}/g" "$POM_FILE"
 cd "$WORKSPACE/simple-lib"
-if ! run_cmd mvn clean package -q; then
+if ! run_cmd mvn -o clean package -q; then
     fail "Failed to rebuild Maven artifact for version ${VERSION_2}"
 fi
 
@@ -198,7 +198,7 @@ cat > "$WORKSPACE/consumer/pom.xml" <<EOF
 EOF
 
 cd "$WORKSPACE/consumer"
-if run_cmd mvn dependency:resolve -q; then
+if run_cmd mvn org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve -q; then
     pass
 else
     fail "Maven failed to resolve dependency"
