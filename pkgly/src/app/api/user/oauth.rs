@@ -39,6 +39,7 @@ use super::{
 };
 
 mod accounts;
+mod claims;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -82,10 +83,8 @@ struct IdTokenClaims {
     name: Option<String>,
     #[serde(default)]
     given_name: Option<String>,
-    #[serde(default)]
-    roles: Option<Vec<String>>,
-    #[serde(default)]
-    groups: Option<Vec<String>>,
+    roles: Option<serde_json::Value>,
+    groups: Option<serde_json::Value>,
 }
 
 const OAUTH_STATE_TTL_SECONDS: i64 = 300;
@@ -373,7 +372,11 @@ pub async fn callback(
             }
         };
 
-    let claim_groups = extract_roles(exchange.provider.clone(), &claims);
+    let claim_groups = extract_roles(
+        exchange.provider.clone(),
+        &claims,
+        service.split_scalar_claims_on_comma(&exchange.provider),
+    );
     let mapped_roles = map_roles_from_claims(
         exchange.provider.clone(),
         &claim_groups,
@@ -597,13 +600,12 @@ fn internal_login_error() -> Response {
     ResponseBuilder::internal_server_error().json(&api_error)
 }
 
-fn extract_roles(provider: OAuth2ProviderKind, claims: &IdTokenClaims) -> Vec<String> {
+fn extract_roles(provider: OAuth2ProviderKind, claims: &IdTokenClaims, split: bool) -> Vec<String> {
     let mut collected = Vec::new();
-    if let Some(roles) = claims.roles.as_ref() {
-        collected.extend(roles.iter().cloned());
-    }
-    if let Some(groups) = claims.groups.as_ref() {
-        collected.extend(groups.iter().cloned());
+    for (name, value) in [("roles", &claims.roles), ("groups", &claims.groups)] {
+        if let Some(names) = claims::lenient_string_list(name, value.as_ref(), split) {
+            collected.extend(names);
+        }
     }
 
     if collected.is_empty()

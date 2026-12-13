@@ -72,12 +72,15 @@ pub(super) async fn authorize(
     Ok(user)
 }
 
+pub(super) fn has_role(roles: &[String], name: &str) -> bool {
+    roles.iter().any(|role| role.eq_ignore_ascii_case(name))
+}
+
 async fn sync_oauth_role_flags(
     conn: &mut PgConnection,
     user_id: i32,
     roles: &[String],
 ) -> Result<(), Response> {
-    let has_role = |name: &str| roles.iter().any(|role| role.eq_ignore_ascii_case(name));
     // Mark only elevations applied by OAuth so revocation preserves local grants.
     sqlx::query(
         r#"
@@ -96,9 +99,9 @@ async fn sync_oauth_role_flags(
         "#,
     )
     .bind(user_id)
-    .bind(has_role("admin"))
-    .bind(has_role("user_manager"))
-    .bind(has_role("system_manager"))
+    .bind(has_role(roles, "admin"))
+    .bind(has_role(roles, "user_manager"))
+    .bind(has_role(roles, "system_manager"))
     .execute(conn)
     .await
     .map_err(|err| {

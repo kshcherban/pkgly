@@ -13,11 +13,11 @@ fn extract_roles_combines_roles_and_groups() {
         preferred_username: None,
         name: None,
         given_name: None,
-        roles: Some(vec!["admin".to_string(), "admin".to_string()]),
-        groups: Some(vec!["team-a".to_string()]),
+        roles: Some(serde_json::json!(["admin", "admin"])),
+        groups: Some(serde_json::json!(["team-a"])),
     };
 
-    let roles = extract_roles(OAuth2ProviderKind::Microsoft, &claims);
+    let roles = extract_roles(OAuth2ProviderKind::Microsoft, &claims, false);
     assert_eq!(roles, vec!["admin", "team-a"]);
 }
 
@@ -35,7 +35,7 @@ fn extract_roles_adds_google_fallback_when_missing() {
         groups: None,
     };
 
-    let roles = extract_roles(OAuth2ProviderKind::Google, &claims);
+    let roles = extract_roles(OAuth2ProviderKind::Google, &claims, false);
     assert_eq!(roles, vec!["group:user@example.com".to_string()]);
 }
 
@@ -53,7 +53,7 @@ fn extract_roles_skips_google_email_fallback_when_unverified() {
         groups: None,
     };
 
-    let roles = extract_roles(OAuth2ProviderKind::Google, &claims);
+    let roles = extract_roles(OAuth2ProviderKind::Google, &claims, false);
     assert!(roles.is_empty());
 }
 
@@ -239,7 +239,7 @@ fn generic_oidc_principal_uses_standard_claims_and_never_assumes_verified_email(
         assert_eq!(principal.email_verified, verified == Some(true));
         assert_eq!(principal.display_name, "Display Name");
         assert_eq!(principal.email.as_deref(), Some("user@example.com"));
-        assert!(extract_roles("company-sso".parse().unwrap(), &claims).is_empty());
+        assert!(extract_roles("company-sso".parse().unwrap(), &claims, false).is_empty());
     }
 }
 
