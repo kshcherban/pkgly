@@ -1,3 +1,5 @@
+// ABOUTME: Parses scope declarations on enum variants.
+// ABOUTME: Generates scope metadata and relationships for the Scopes derive.
 //!
 //! ```rust,ignore
 //! #[derive(Scopes)]
@@ -77,7 +79,7 @@ impl ScopeEntry {
     }
 }
 impl syn::parse::Parse for ScopeAttribute {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let mut title = None;
         let mut parent = None;
         while !input.is_empty() {

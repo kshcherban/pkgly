@@ -84,8 +84,11 @@ Python packaging commands run through `/opt/python`, a virtual environment that
 can access Debian's setuptools and wheel packages without modifying the managed
 system Python environment.
 
-The runner preloads Maven plugins using the fixture POM. The smoke check and
-integration suite package the Java fixture offline. Deployments, consumer
+The runner preloads Maven plugins by running the fixture POM through the
+`deploy` phase with installation and deployment disabled. This avoids plugin
+prefix lookups and keeps the fixture out of the local repository. The smoke
+check repeats the lifecycle offline with the Java sources. The integration
+suite also packages the fixture offline. Deployments, consumer
 resolution and upstream proxy checks still use real repositories. A cold
 runner build and the upstream proxy check still require Maven Central.
 

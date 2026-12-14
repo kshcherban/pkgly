@@ -1,3 +1,8 @@
+// ABOUTME: Exposes the workspace's procedural macros to Rust crates.
+// ABOUTME: Parses derive inputs and turns expansion errors into compiler diagnostics.
+#[cfg(test)]
+mod tests;
+
 pub(crate) mod dyn_repository_handler;
 pub(crate) mod nu_type;
 pub(crate) mod serde;
