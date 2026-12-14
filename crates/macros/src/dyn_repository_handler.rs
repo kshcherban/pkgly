@@ -14,7 +14,7 @@ pub struct ContainerAttributes {
     pub error: syn::Type,
 }
 impl Parse for ContainerAttributes {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut error: Option<syn::Type> = None;
         while !input.is_empty() {
             if input.peek(syn::Token![,]) {
@@ -57,13 +57,13 @@ pub(crate) fn expand(derive_input: DeriveInput) -> Result<TokenStream> {
         let Fields::Unnamed(fields) = fields else {
             return Err(syn::Error::new(ident.span(), "Expected tuple variant"));
         };
-        if fields.unnamed.len() != 1 {
+        let mut fields = fields.unnamed.iter();
+        let (Some(field), None) = (fields.next(), fields.next()) else {
             return Err(syn::Error::new(
                 ident.span(),
                 "Expected tuple variant with one field",
             ));
-        }
-        let field = fields.unnamed.first().unwrap();
+        };
         let ty = &field.ty;
         let from = quote! {
             impl std::convert::From<#ty> for #ident {

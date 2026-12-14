@@ -1,3 +1,5 @@
+// ABOUTME: Expands the NuType derive for single-field structs.
+// ABOUTME: Supports both named fields and tuple fields.
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Result};
@@ -10,14 +12,13 @@ pub(crate) fn expand(input: DeriveInput) -> Result<TokenStream> {
         ));
     };
     // TODO: Non String nu types
-    if struct_data.fields.len() != 1 {
+    let mut fields = struct_data.fields.iter();
+    let (Some(field), None) = (fields.next(), fields.next()) else {
         return Err(syn::Error::new_spanned(
             input,
             "NuType can only be derived for structs with a single field",
         ));
-    }
-
-    let field = struct_data.fields.iter().next().unwrap();
+    };
 
     let (field_ref, other_ref, value) = if let Some(ident) = &field.ident {
         (
