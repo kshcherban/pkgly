@@ -30,7 +30,8 @@ for command in "${commands[@]}"; do
 done
 
 cp -r /fixtures/maven/simple-lib "$workspace/simple-lib"
-mvn -B -ntp -o -q -f "$workspace/simple-lib/pom.xml" clean package \
+mvn -B -ntp -o -q -f "$workspace/simple-lib/pom.xml" clean deploy \
+    -Dmaven.install.skip=true -Dmaven.deploy.skip=true \
     org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve
 
 cp -r /fixtures/python/test-pkg "$workspace/python-package"

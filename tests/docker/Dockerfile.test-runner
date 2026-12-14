@@ -126,8 +126,8 @@ WORKDIR /workspace
 
 # Load the fixture's lifecycle plugins without installing or deploying the test artifact.
 COPY --from=maven-fixture /pom.xml /opt/maven-fixture/pom.xml
-RUN mvn -B -ntp -q -f /opt/maven-fixture/pom.xml clean \
-    resources:help compiler:help surefire:help jar:help install:help deploy:help \
+RUN mvn -B -ntp -f /opt/maven-fixture/pom.xml clean deploy \
+    -Dmaven.install.skip=true -Dmaven.deploy.skip=true \
     org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve
 
 # Default command (can be overridden)
