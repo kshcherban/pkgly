@@ -88,9 +88,10 @@ The runner preloads Maven plugins by running the fixture POM through the
 `deploy` phase with installation and deployment disabled. This avoids plugin
 prefix lookups and keeps the fixture out of the local repository. The smoke
 check repeats the lifecycle offline with the Java sources. The integration
-suite also packages the fixture offline. Deployments, consumer
-resolution and upstream proxy checks still use real repositories. A cold
-runner build and the upstream proxy check still require Maven Central.
+suite also packages the fixture offline. Deployments, consumer resolution and
+the Maven proxy check use the integration stack; the proxy fetches the fixture
+from `maven-hosted` instead of Maven Central. Only a cold runner build requires
+Maven Central.
 
 The repository tests use a surviving Maven artifact for the unauthenticated
 upload check, credentials when reading metadata from the authenticated NPM

@@ -103,7 +103,7 @@ WHERE NOT EXISTS (
     WHERE subscription_key = 'runtime-loopback-security-test'
 );
 
--- Maven Proxy Repository
+-- Maven Proxy Repository (proxies the local maven-hosted repo for deterministic tests)
 INSERT INTO repositories (id, storage_id, name, repository_type, visibility, active)
 VALUES (
     '11111111-0000-0000-0000-000000000002'::uuid,
@@ -116,7 +116,7 @@ VALUES (
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO repository_configs (repository_id, key, value) VALUES
-    ('11111111-0000-0000-0000-000000000002'::uuid, 'maven', '{"type": "Proxy", "config": {"routes": [{"url": "https://repo1.maven.org/maven2/"}]}}'::jsonb),
+    ('11111111-0000-0000-0000-000000000002'::uuid, 'maven', '{"type": "Proxy", "config": {"routes": [{"url": "http://pkgly:8888/repositories/test-storage/maven-hosted"}]}}'::jsonb),
     ('11111111-0000-0000-0000-000000000002'::uuid, 'auth', '{"enabled": false}'::jsonb)
 ON CONFLICT (repository_id, key) DO NOTHING;
 
