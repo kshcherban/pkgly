@@ -907,7 +907,7 @@ async fn fake_npm_upstream() -> FakeNpmUpstream {
     let fresh = chrono::Utc::now().to_rfc3339();
     let packument = |name: &str, file: &str| {
         let tarball = |version: &str| {
-            json!({ "name": name, "version": version, "dist": { "tarball": format!(
+            json!({ "name": name, "version": version, "dist": { "unpackedSize": 99999, "integrity": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "tarball": format!(
                 "http://{registry_address}/javascript-upstream/{name}/-/{file}-{version}.tgz"
             )}})
         };
@@ -1079,6 +1079,7 @@ async fn npm_proxy_serves_standard_tarball_urls_for_prefixed_redirecting_upstrea
     // One catalog row per cached tarball, under the real package name, and the
     // presigned redirect target is not what gets recorded.
     let rows = catalog_rows(&db.pool, repo).await;
+    assert_eq!(rows.len(), 2);
     let cached: Vec<_> = rows
         .iter()
         .filter(|(_, version, _)| version == "8.4.1")
@@ -1402,4 +1403,184 @@ fn npm_proxy_config_trusted_tarball_origins_are_optional() {
         config.trusted_tarball_origins[0].as_str(),
         "https://cdn.example.com/blobs"
     );
+}
+
+#[tokio::test]
+async fn npm_proxy_catalog_only_lists_downloaded_archives() -> anyhow::Result<()> {
+    use crate::repository::proxy_indexing::{DatabaseProxyIndexer, ProxyIndexing};
+    use nr_core::repository::project::ProxyArtifactMeta;
+    use sha2::{Digest, Sha256};
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir()?;
+    let upstream = fake_npm_upstream().await;
+    let site = npm_site_with_upstream(
+        &db,
+        root.path(),
+        &format!("http://{}/javascript", upstream.registry),
+    )
+    .await;
+    let repo: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE name='proxy-protected'")
+        .fetch_one(&db.pool)
+        .await?;
+    let (status, body) = proxy_get(&site, Method::GET, "vite").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?["versions"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(catalog_rows(&db.pool, repo).await.is_empty());
+    let query = "SELECT size_bytes,content_digest,upstream_digest FROM package_files WHERE repository_id=$1";
+    assert!(
+        sqlx::query(query)
+            .bind(repo)
+            .fetch_all(&db.pool)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        proxy_get(&site, Method::GET, "vite/-/vite-8.4.1.tgz")
+            .await
+            .1,
+        FAKE_TARBALL
+    );
+    let expected = (
+        FAKE_TARBALL.len() as i64,
+        format!("sha256:{:x}", Sha256::digest(FAKE_TARBALL)),
+        format!("sha256:{}", "00".repeat(32)),
+    );
+    let indexer = DatabaseProxyIndexer::new(site.clone(), repo);
+    for pass in 0..3 {
+        if pass == 1 {
+            indexer
+                .record_cached_artifact(
+                    ProxyArtifactMeta::builder("vite", "vite", "packages/vite/vite-8.4.1.tgz")
+                        .version("8.4.1")
+                        .size(99999)
+                        .upstream_digest(" ")
+                        .build(),
+                )
+                .await?;
+        }
+        if pass == 2 {
+            crate::search::reindex::reindex_repository(
+                site.clone(),
+                repo,
+                crate::search::reindex::ReindexKind::NpmProxy,
+            )
+            .await?;
+        }
+        let rows: Vec<(i64, String, String)> =
+            sqlx::query_as(query).bind(repo).fetch_all(&db.pool).await?;
+        assert_eq!(
+            rows.as_slice(),
+            std::slice::from_ref(&expected),
+            "pass {pass}"
+        );
+    }
+    site.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn npm_proxy_catalog_reindex_checks_legacy_rows_against_storage() -> anyhow::Result<()> {
+    use crate::repository::proxy_indexing::{DatabaseProxyIndexer, ProxyIndexing};
+    use nr_core::repository::project::ProxyArtifactMeta;
+    use nr_storage::{FileContent, Storage};
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir()?;
+    let site = npm_site(&db, root.path()).await;
+    let repo: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE name='proxy-protected'")
+        .fetch_one(&db.pool)
+        .await?;
+    let indexer = DatabaseProxyIndexer::new(site.clone(), repo);
+    for version in ["1.0.0", "2.0.0"] {
+        indexer
+            .record_cached_artifact(
+                ProxyArtifactMeta::builder(
+                    "demo",
+                    "demo",
+                    format!("packages/demo/demo-{version}.tgz"),
+                )
+                .version(version)
+                .size(10000)
+                .build(),
+            )
+            .await?;
+    }
+    let storage = site.get_repository(repo).unwrap().get_storage();
+    let packument = json!({"versions": {"1.0.0": {"dist": {"shasum":"A".repeat(40)}}}});
+    storage
+        .save_file(
+            repo,
+            FileContent::Content(serde_json::to_vec(&packument)?),
+            &StoragePath::from("metadata-v2/packages/demo/document.json"),
+        )
+        .await?;
+    storage
+        .save_file(
+            repo,
+            FileContent::Content(b"abc".to_vec()),
+            &StoragePath::from("packages/demo/demo-1.0.0.tgz"),
+        )
+        .await?;
+    for _ in 0..2 {
+        let count = crate::search::reindex::reindex_repository(
+            site.clone(),
+            repo,
+            crate::search::reindex::ReindexKind::NpmProxy,
+        )
+        .await?;
+        assert_eq!(count, 1);
+        let rows:Vec<(i64,String,String)>=sqlx::query_as("SELECT size_bytes,content_digest,upstream_digest FROM package_files WHERE repository_id=$1").bind(repo).fetch_all(&db.pool).await?;
+        assert_eq!(
+            rows,
+            vec![(
+                3,
+                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                format!("sha1:{}", "a".repeat(40))
+            )]
+        );
+    }
+    site.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn npm_proxy_catalog_upsert_preserves_digests_when_blank() -> anyhow::Result<()> {
+    use nr_core::database::entities::package_file::{DBPackageFile, PackageFileUpsertInput};
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir()?;
+    let site = npm_site(&db, root.path()).await;
+    let repo: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE name='proxy-protected'")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut input = PackageFileUpsertInput {
+        repository_id: repo,
+        project_id: None,
+        project_version_id: None,
+        package: "demo".into(),
+        name: "1.0.0".into(),
+        path: "packages/demo/demo-1.0.0.tgz".into(),
+        size_bytes: 123,
+        referenced_size_bytes: None,
+        content_digest: Some("sha256:abc".into()),
+        upstream_digest: Some("sha1:def".into()),
+        modified_at: chrono::Utc::now().fixed_offset(),
+    };
+    let first = DBPackageFile::upsert_file_row(&db.pool, input.clone()).await?;
+    input.content_digest = None;
+    input.upstream_digest = Some(" ".into());
+    input.size_bytes = 0;
+    let after = DBPackageFile::upsert_file_row(&db.pool, input).await?;
+    assert_eq!(after.size_bytes, first.size_bytes);
+    assert_eq!(after.content_digest, first.content_digest);
+    assert_eq!(after.upstream_digest, first.upstream_digest);
+    site.close().await;
+    Ok(())
 }

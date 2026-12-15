@@ -7,15 +7,45 @@ use super::{
 };
 
 #[test]
-fn normalize_digest_prefixes_plain_hashes() {
+fn normalize_digest_recognizes_only_known_bare_hex_lengths() {
+    for (length, algorithm) in [(40, "sha1"), (64, "sha256")] {
+        let hash = "AB".repeat(length / 2);
+        assert_eq!(
+            normalize_digest(Some(&hash)),
+            Some(format!("{algorithm}:{}", hash.to_lowercase()))
+        );
+    }
+    for value in [
+        "deadbeef",
+        &"z".repeat(64),
+        "vendor:NonHex",
+        "sha512-!bad",
+        "sha256-",
+        "unknown-QQ==",
+    ] {
+        assert_eq!(normalize_digest(Some(value)).as_deref(), Some(value));
+    }
     assert_eq!(
-        normalize_digest(Some("deadbeef")).as_deref(),
-        Some("sha256:deadbeef")
+        normalize_digest(Some(" sha512:ABCD ")).as_deref(),
+        Some("sha512:abcd")
     );
-    assert_eq!(
-        normalize_digest(Some("sha256:deadbeef")).as_deref(),
-        Some("sha256:deadbeef")
-    );
+    assert_eq!(normalize_digest(None), None);
+    assert_eq!(normalize_digest(Some("  ")), None);
+}
+
+#[test]
+fn normalize_digest_decodes_padded_and_unpadded_sri() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for (algorithm, length) in [("sha1", 20), ("sha256", 32), ("sha384", 48), ("sha512", 64)] {
+        let encoded = STANDARD.encode(vec![0xab; length]);
+        for payload in [encoded.as_str(), encoded.trim_end_matches('=')] {
+            let sri = format!("{algorithm}-{payload}");
+            assert_eq!(
+                normalize_digest(Some(&sri)),
+                Some(format!("{algorithm}:{}", "ab".repeat(length)))
+            );
+        }
+    }
 }
 
 #[test]

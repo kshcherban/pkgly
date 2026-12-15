@@ -142,6 +142,51 @@ async fn delete_version_by_path(
     Ok(outcome.rows_affected())
 }
 
+/// Update the same cached file in place. Deleting its version would cascade to
+/// package_files before the catalog upsert has a chance to retain its digests.
+async fn update_cached_version(
+    db: &PgPool,
+    project_id: Uuid,
+    version: &str,
+    path: &str,
+    meta: &ProxyArtifactMeta,
+) -> Result<bool, ProxyIndexingError> {
+    use nr_core::database::entities::{
+        package_file::DBPackageFile, project::versions::DBProjectVersion,
+    };
+
+    let mut patch = serde_json::to_value(meta)?;
+    for key in ["content_digest", "upstream_digest"] {
+        if patch[key]
+            .as_str()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            patch[key] = serde_json::Value::Null;
+        }
+    }
+    let updated = sqlx::query_as::<_, DBProjectVersion>(
+        "UPDATE project_versions SET
+            extra = jsonb_set(extra, '{extra}', (extra->'extra') || jsonb_strip_nulls(
+                CASE WHEN extra->'extra'->>'content_digest' IS NOT NULL AND $4::jsonb->>'content_digest' IS NULL
+                     THEN $4::jsonb - 'size' ELSE $4::jsonb END)),
+            updated_at = NOW()
+         WHERE project_id=$1 AND version=$2 AND LOWER(path)=$3
+           AND extra->'extra'->>'type'='proxy_artifact'
+         RETURNING *",
+    )
+    .bind(project_id)
+    .bind(version)
+    .bind(path)
+    .bind(patch)
+    .fetch_optional(db)
+    .await?;
+    if let Some(updated) = updated {
+        DBPackageFile::upsert_from_project_version(db, &updated).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Records a cached proxy artifact in the catalog.
 ///
 /// The operation is idempotent: recording the same artifact again, or an
@@ -179,10 +224,12 @@ async fn record_cached_artifact_in(
     }
     let project = ensure_project(db, repository_id, meta).await?;
 
+    let version_path = normalize_version_path(&meta.cache_path, &meta.package_key, &version);
+    if update_cached_version(db, project.id, &version, &version_path, meta).await? {
+        return Ok(());
+    }
     let mut version_data = VersionData::default();
     version_data.set_proxy_artifact(meta)?;
-
-    let version_path = normalize_version_path(&meta.cache_path, &meta.package_key, &version);
     delete_conflicting_versions(db, repository_id, project.id, &version, &version_path).await?;
 
     let new_version = NewVersion {

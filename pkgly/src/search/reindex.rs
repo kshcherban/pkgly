@@ -134,10 +134,14 @@ pub async fn reindex_repository(
         );
     }
 
-    reindex_package_file_catalog(&site, repository_id).await
+    reindex_package_file_catalog(&site, &repository).await
 }
 
-async fn reindex_package_file_catalog(site: &Pkgly, repository_id: Uuid) -> anyhow::Result<usize> {
+async fn reindex_package_file_catalog(
+    site: &Pkgly,
+    repository: &DynRepository,
+) -> anyhow::Result<usize> {
+    let repository_id = repository.id();
     let rows = sqlx::query_as::<_, DBProjectVersion>(
         r#"
         SELECT *
@@ -158,6 +162,10 @@ async fn reindex_package_file_catalog(site: &Pkgly, repository_id: Uuid) -> anyh
 
     let mut processed = 0usize;
     for version in rows.iter() {
+        if let DynRepository::NPM(NPMRegistry::Proxy(proxy)) = repository {
+            processed += usize::from(proxy.reindex_tarball(version).await?);
+            continue;
+        }
         match DBPackageFile::upsert_from_project_version(&site.database, version).await {
             Ok(Some(_)) => {
                 processed += 1;

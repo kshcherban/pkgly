@@ -288,13 +288,16 @@ fn declared_url_is_read_from_the_requested_version() {
         }
     })
     .to_string();
-    let declared = declared_tarball_url(packument.as_bytes(), &request("vite/-/vite-8.4.1.tgz"));
+    let declared = declared_tarball(packument.as_bytes(), &request("vite/-/vite-8.4.1.tgz"));
     assert_eq!(
-        declared.as_ref().map(Url::as_str),
+        declared
+            .as_ref()
+            .and_then(|d| d.url.as_ref())
+            .map(Url::as_str),
         Some("https://libraries.cgr.dev/javascript-upstream/vite/-/vite-8.4.1.tgz")
     );
     // A legacy client URL resolves to the same upstream location.
-    let legacy = declared_tarball_url(
+    let legacy = declared_tarball(
         packument.as_bytes(),
         &request("javascript-upstream/vite/-/vite-8.4.1.tgz"),
     );
@@ -310,9 +313,12 @@ fn declared_url_falls_back_to_matching_the_file_name() {
         }
     })
     .to_string();
-    let declared = declared_tarball_url(packument.as_bytes(), &request("odd/-/odd-build7.tgz"));
+    let declared = declared_tarball(packument.as_bytes(), &request("odd/-/odd-build7.tgz"));
     assert_eq!(
-        declared.as_ref().map(Url::as_str),
+        declared
+            .as_ref()
+            .and_then(|d| d.url.as_ref())
+            .map(Url::as_str),
         Some("https://cdn.example.net/blobs/odd-build7.tgz")
     );
 }
@@ -325,15 +331,16 @@ fn declared_url_is_absent_for_unknown_versions_and_bad_documents() {
     })
     .to_string();
     assert_eq!(
-        declared_tarball_url(packument.as_bytes(), &request("vite/-/vite-8.4.0.tgz")),
+        declared_tarball(packument.as_bytes(), &request("vite/-/vite-8.4.0.tgz"))
+            .and_then(|d| d.url),
         None
     );
     assert_eq!(
-        declared_tarball_url(packument.as_bytes(), &request("vite/-/vite-9.9.9.tgz")),
+        declared_tarball(packument.as_bytes(), &request("vite/-/vite-9.9.9.tgz")),
         None
     );
     assert_eq!(
-        declared_tarball_url(b"<html>", &request("vite/-/vite-8.4.0.tgz")),
+        declared_tarball(b"<html>", &request("vite/-/vite-8.4.0.tgz")),
         None
     );
 }
@@ -489,4 +496,18 @@ fn non_http_declared_urls_are_never_candidates() {
         ),
         ["+https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz"]
     );
+}
+
+#[test]
+fn declaration_matches_integrity_to_version_and_falls_back_to_shasum() {
+    let document = json!({"versions":{
+        "1.0.0":{"dist":{"integrity":"sha512-AA==","shasum":"ignore"}},
+        "2.0.0":{"dist":{"integrity":"  ","shasum":"fallback","tarball":"https://example.com/odd-build7.tgz"}}
+    }}).to_string();
+    let first = declared_tarball(document.as_bytes(), &request("odd/-/odd-1.0.0.tgz")).unwrap();
+    assert_eq!(first.digest.as_deref(), Some("sha512-AA=="));
+    assert!(first.url.is_none());
+    let second = declared_tarball(document.as_bytes(), &request("odd/-/odd-build7.tgz")).unwrap();
+    assert_eq!(second.digest.as_deref(), Some("fallback"));
+    assert_eq!(second.version, "2.0.0");
 }

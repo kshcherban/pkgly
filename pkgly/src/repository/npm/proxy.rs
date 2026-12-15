@@ -9,15 +9,16 @@
 //! - Keeps the shared package catalog up to date via the `ProxyIndexing`
 //!   interface so proxied packages participate in global search.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock},
-};
+use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
 use http::{StatusCode, header::CONTENT_TYPE};
 use nr_core::{
-    database::entities::repository::{DBRepository, DBRepositoryConfig},
+    database::entities::{
+        package_file::DBPackageFile,
+        project::versions::DBProjectVersion,
+        repository::{DBRepository, DBRepositoryConfig},
+    },
     repository::{
         Visibility,
         config::RepositoryConfigType,
@@ -28,8 +29,8 @@ use nr_core::{
 };
 use nr_storage::{DynStorage, FileContent, FileType, Storage, StorageFile, StorageFileMeta};
 use parking_lot::{RwLock, RwLockReadGuard};
-use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
@@ -381,6 +382,69 @@ impl NpmProxyRegistry {
         }
     }
 
+    /// Look up a checksum for a direct cache-path request without fetching metadata upstream.
+    async fn cached_declaration(&self, path: &StoragePath) -> Option<tarball::DeclaredTarball> {
+        let (package, file) = npm_package_components(path)?;
+        let request = TarballRequest::parse(&StoragePath::from(format!("{package}/-/{file}")))?;
+        let package = StoragePath::from(package);
+        let metadata = metadata_cache_path_for_npm_proxy(&package);
+        let (reader, meta) =
+            open_cached_file(&self.storage(), self.0.id, &metadata, Some(&package))
+                .await
+                .ok()??
+                .file()?;
+        let bytes = reader
+            .read_to_vec(meta.file_type.file_size as usize)
+            .await
+            .ok()?;
+        tarball::declared_tarball(&bytes, &request)
+    }
+
+    /// Reconcile older packument-derived rows without requesting anything upstream.
+    pub(crate) async fn reindex_tarball(&self, version: &DBProjectVersion) -> anyhow::Result<bool> {
+        let Some(mut meta) = version.extra.proxy_artifact() else {
+            return Ok(false);
+        };
+        let path = StoragePath::from_untrusted(&meta.cache_path)?;
+        let storage = self.storage();
+        if cached_file_information(&storage, self.id(), &path, None)
+            .await?
+            .is_none()
+        {
+            // Keep the original version metadata. Only prune the derived file listing.
+            sqlx::query(
+                "DELETE FROM package_files f USING project_versions v
+                 WHERE f.project_version_id=v.id AND v.id=$1 AND f.repository_id=$2 AND v.updated_at=$3",
+            )
+            .bind(version.id)
+            .bind(self.id())
+            .bind(version.updated_at)
+            .execute(&self.0.site.database)
+            .await?;
+            return Ok(false);
+        }
+        if meta.content_digest.is_none() {
+            let (reader, _) = storage
+                .open_file(self.id(), &path)
+                .await?
+                .and_then(StorageFile::file)
+                .ok_or_else(|| anyhow::anyhow!("Missing cached npm archive {path}"))?;
+            let archive = crate::repository::hosted::HostedFile::read(reader).await?;
+            meta.content_digest = Some(format!("sha256:{}", archive.sha256));
+            meta.size = Some(archive.size);
+            if meta.upstream_digest.is_none() {
+                meta.upstream_digest = self
+                    .cached_declaration(&path)
+                    .await
+                    .and_then(|entry| entry.digest);
+            }
+            self.indexer().record_cached_artifact(meta).await?;
+        } else {
+            DBPackageFile::upsert_from_project_version(&self.0.site.database, version).await?;
+        }
+        Ok(true)
+    }
+
     /// Downloads `url` into `cache_path` and records it in the catalog.
     /// Returns `false` when the upstream did not serve the tarball.
     ///
@@ -390,6 +454,7 @@ impl NpmProxyRegistry {
     async fn fetch_tarball(
         &self,
         candidate: &TarballCandidate,
+        declaration: Option<&tarball::DeclaredTarball>,
         cache_path: &StoragePath,
     ) -> Result<bool, NPMRegistryError> {
         let url = &candidate.url;
@@ -428,14 +493,16 @@ impl NpmProxyRegistry {
             Ok(_) => {}
             Err(nr_storage::StorageError::PathCollision(_)) => {
                 debug!(url = %logged_url, ?cache_path, "Skipping cache write for existing npm resource");
+                return Ok(true);
             }
             Err(other) => return Err(other.into()),
         }
         if let Err(error) = record_npm_proxy_cache_hit(
             self.indexer().as_ref(),
             cache_path,
-            bytes.len() as u64,
+            &bytes,
             Some(url),
+            declaration,
         )
         .await
         {
@@ -485,23 +552,25 @@ impl NpmProxyRegistry {
         if document.is_none() {
             document = self.package_document_hint(&request.package).await;
         }
-        let declared = document
+        let declaration = document
             .as_deref()
-            .and_then(|bytes| tarball::declared_tarball_url(bytes, request));
+            .and_then(|bytes| tarball::declared_tarball(bytes, request));
+        let declared = declaration.as_ref().and_then(|entry| entry.url.as_ref());
         let routes = self.routes().clone();
         let scope = self.scope();
         let cache_path = request.cache_path();
-        if let Some(declared) = declared.as_ref().filter(|url| !scope.all.contains(url)) {
+        if let Some(declared) = declared.filter(|url| !scope.all.contains(url)) {
             debug!(
                 package = %request.package,
                 url = %sanitize_url_for_logging(declared),
                 "Ignoring declared npm tarball URL outside the repository scope"
             );
         }
-        for candidate in
-            tarball::upstream_tarball_candidates(&routes, &scope, request, declared.as_ref())
-        {
-            if self.fetch_tarball(&candidate, &cache_path).await? {
+        for candidate in tarball::upstream_tarball_candidates(&routes, &scope, request, declared) {
+            if self
+                .fetch_tarball(&candidate, declaration.as_ref(), &cache_path)
+                .await?
+            {
                 return Ok(TarballLookup::Cached(cache_path));
             }
         }
@@ -583,25 +652,25 @@ impl NpmProxyRegistry {
                             Ok(_) => {}
                             Err(nr_storage::StorageError::PathCollision(_)) => {
                                 debug!(%url, ?cache_path, "Skipping cache write for existing npm resource");
+                                return Ok(true);
                             }
                             Err(other) => return Err(other.into()),
                         }
 
-                        // The resource is cached at this point. A catalog
-                        // failure must not turn a served download into a 500.
-                        let indexed = if tarball_cache_path.is_some() {
-                            record_npm_proxy_cache_hit(
+                        // A packument lists available versions. Only stored tarballs belong in the catalog.
+                        if tarball_cache_path.is_some() {
+                            let declaration = self.cached_declaration(&cache_path).await;
+                            if let Err(error) = record_npm_proxy_cache_hit(
                                 self.indexer().as_ref(),
                                 &cache_path,
-                                bytes.len() as u64,
+                                &bytes,
                                 Some(&url),
+                                declaration.as_ref(),
                             )
                             .await
-                        } else {
-                            record_npm_metadata_cache_hit(self.indexer().as_ref(), &bytes).await
-                        };
-                        if let Err(error) = indexed {
-                            warn!(%url, %error, "Failed to index cached npm proxy resource");
+                            {
+                                warn!(%url, %error, "Failed to index cached npm proxy resource");
+                            }
                         }
                         debug!(%url, "Cached npm proxy resource");
                         return Ok(true);
@@ -1048,22 +1117,29 @@ fn npm_package_components(path: &StoragePath) -> Option<(String, String)> {
     Some((package_name, file_name))
 }
 
-pub(super) fn npm_proxy_meta_from_cache_path(
+fn npm_proxy_meta_from_cache_path(
     path: &StoragePath,
-    size: u64,
+    bytes: &[u8],
     upstream_url: Option<&Url>,
+    declaration: Option<&tarball::DeclaredTarball>,
 ) -> Option<ProxyArtifactMeta> {
     let (package_name, file_name) = npm_package_components(path)?;
-    let version = super::utils::extract_version_from_file(&file_name, &package_name)?;
+    let version = super::utils::extract_version_from_file(&file_name, &package_name)
+        .or_else(|| declaration.map(|entry| entry.version.clone()))?;
     let mut builder =
         ProxyArtifactMeta::builder(package_name.clone(), package_name.clone(), path.to_string())
             .version(version)
-            .size(size)
+            .size(bytes.len() as u64)
             .fetched_at(Utc::now());
     if let Some(url) = upstream_url {
         builder = builder.upstream_url(url.to_string());
     }
-    Some(builder.build())
+    if let Some(digest) = declaration.and_then(|entry| entry.digest.as_ref()) {
+        builder = builder.upstream_digest(digest.clone());
+    }
+    let mut meta = builder.build();
+    meta.content_digest = Some(format!("sha256:{:x}", Sha256::digest(bytes)));
+    Some(meta)
 }
 
 pub(super) fn npm_proxy_key_from_cache_path(path: &StoragePath) -> Option<ProxyArtifactKey> {
@@ -1076,107 +1152,14 @@ pub(super) fn npm_proxy_key_from_cache_path(path: &StoragePath) -> Option<ProxyA
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct NpmPackageDocument {
-    name: Option<String>,
-    #[serde(default)]
-    versions: HashMap<String, NpmVersionDocument>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NpmVersionDocument {
-    version: Option<String>,
-    #[serde(default)]
-    dist: Option<NpmDistMetadata>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NpmDistMetadata {
-    tarball: Option<String>,
-    integrity: Option<String>,
-    shasum: Option<String>,
-    #[serde(default, rename = "unpackedSize")]
-    unpacked_size: Option<u64>,
-}
-
-fn meta_from_version_entry(
-    package_name: &str,
-    declared_version: &str,
-    version: &NpmVersionDocument,
-) -> Option<ProxyArtifactMeta> {
-    let dist = version.dist.as_ref()?;
-    let tarball = dist.tarball.as_ref()?;
-    let url = Url::parse(tarball).ok()?;
-    // Key the catalog row by the real package name so it matches the row
-    // written when the tarball itself is cached, wherever upstream hosts it.
-    let canonical_path =
-        tarball::tarball_cache_path(package_name, &tarball::tarball_file_name(&url)?);
-    let version = version
-        .version
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .unwrap_or(declared_version);
-
-    let mut builder = ProxyArtifactMeta::builder(
-        package_name.to_string(),
-        package_name.to_string(),
-        canonical_path.to_string(),
-    )
-    .version(version.to_string())
-    .upstream_url(url.to_string());
-
-    if let Some(digest) = dist.integrity.as_ref().or(dist.shasum.as_ref()) {
-        if !digest.is_empty() {
-            builder = builder.upstream_digest(digest.clone());
-        }
-    }
-    if let Some(size) = dist.unpacked_size {
-        builder = builder.size(size);
-    }
-
-    Some(builder.build())
-}
-
-pub(super) async fn record_npm_metadata_cache_hit(
-    indexer: &dyn ProxyIndexing,
-    metadata: &[u8],
-) -> Result<(), ProxyIndexingError> {
-    let doc: NpmPackageDocument = match serde_json::from_slice(metadata) {
-        Ok(doc) => doc,
-        Err(err) => {
-            warn!(?err, "Failed to parse npm metadata for indexing");
-            return Ok(());
-        }
-    };
-
-    let Some(package_name) = doc
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-    else {
-        warn!("NPM metadata missing package name, skipping indexing");
-        return Ok(());
-    };
-
-    for (declared_version, version_doc) in doc.versions {
-        if let Some(meta) = meta_from_version_entry(&package_name, &declared_version, &version_doc)
-        {
-            indexer.record_cached_artifact(meta).await?;
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) async fn record_npm_proxy_cache_hit(
+async fn record_npm_proxy_cache_hit(
     indexer: &dyn ProxyIndexing,
     path: &StoragePath,
-    size: u64,
+    bytes: &[u8],
     upstream_url: Option<&Url>,
+    declaration: Option<&tarball::DeclaredTarball>,
 ) -> Result<(), ProxyIndexingError> {
-    let meta = npm_proxy_meta_from_cache_path(path, size, upstream_url);
+    let meta = npm_proxy_meta_from_cache_path(path, bytes, upstream_url, declaration);
     record_proxy_cache_hit(indexer, meta).await
 }
 

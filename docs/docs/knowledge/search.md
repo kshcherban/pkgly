@@ -97,7 +97,19 @@ pkgly search backfill --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-
 
 The command streams missing archive data from local storage or S3, so budget for one full read of each incomplete archive. It lists Python release directories to discover additional distributions. The first distribution keeps the release's existing catalog path. The other files use individual paths. The command fills missing version fields and catalog values in one transaction per archive, treating zero as the catalog's unknown size. It preserves existing nonzero catalog sizes, digests and explicit version sizes. It also creates missing catalog rows.
 
-The command reports failed versions and exits with a nonzero status if any failed. Resolve missing files or storage access errors and rerun the same command. Completed archives retain their values. Refresh **Packages** to verify **Size** and **Blob Digest**. No separate reindex is needed. Ordinary reindexing reads version metadata and does not scan storage.
+The command reports failed versions and exits with a nonzero status if any failed. Resolve missing files or storage access errors and rerun the same command. Completed archives retain their values. Refresh **Packages** to verify **Size** and **Blob Digest**. No separate reindex is needed. Hosted reindexing reads version metadata and does not scan storage.
+
+### npm proxy catalog
+
+The npm registry API lists available versions from the cached package document (packument). Packages, global search and retention only use catalog entries for downloaded tarballs. Fetching a packument alone creates no file entries. A tarball download records its compressed byte count and SHA-256. The catalog stores the matching version's `dist.integrity` or fallback `dist.shasum` separately as the upstream digest. The Packages view prefers the measured SHA-256. SRI digests are displayed in `algorithm:hex` form.
+
+To reconcile a proxy populated by earlier releases, run this command once per npm proxy with the server configuration and storage access. Replace the example ID with the proxy repository UUID.
+
+```bash
+pkgly search reindex npm-proxy --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-0000-0000-000000000001
+```
+
+This checks each known path in local storage or S3 and removes stale file listings while keeping version metadata. It reads cached archives that lack a measured digest and looks for upstream checksums in locally cached packuments. It never downloads missing archives from the registry. Repeating the command checks the paths again and skips hashing archives with a recorded digest.
 
 ### Reindex tooling
 Current CLI coverage:
