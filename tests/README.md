@@ -173,7 +173,7 @@ The database is initialized with:
 - **Test Storage:** `test-storage` (local filesystem)
 - **Test Repositories:**
   - `maven-hosted` (MavenHosted)
-  - `maven-proxy` (MavenProxy → Maven Central)
+  - `maven-proxy` (MavenProxy → test-storage/maven-hosted)
   - `npm-hosted` (NpmHosted)
   - `npm-proxy` (NpmProxy → npmjs.org)
   - `docker-proxy` (DockerProxy → Docker Hub)
@@ -204,7 +204,7 @@ All containers communicate on the `test-network` bridge network. Tests run insid
 7. ✅ Verify both versions accessible
 8. ✅ Maven metadata generation
 9. ✅ Maven dependency resolution
-10. ✅ Proxy artifact from Maven Central
+10. ✅ Proxy artifact from maven-hosted
 11. ✅ Proxy caching verification
 12. ✅ Authentication and error handling
 

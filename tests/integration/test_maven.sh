@@ -204,34 +204,53 @@ else
     fail "Maven failed to resolve dependency"
 fi
 
-# Test 8: Proxy repository - fetch from upstream
-print_test "Proxy: fetch commons-lang3 from Maven Central"
-PROXY_ARTIFACT_PATH="/repositories/${MAVEN_PROXY_REPO}/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar"
+# Test 8: Proxy repository - fetch from local hosted upstream
+print_test "Proxy: fetch ${ARTIFACT_ID} from maven-hosted"
+HOSTED_ARTIFACT_PATH="${GROUP_PATH}/${ARTIFACT_ID}/${VERSION_1}/${ARTIFACT_ID}-${VERSION_1}.jar"
+PROXY_ARTIFACT_PATH="/repositories/${MAVEN_PROXY_REPO}/${HOSTED_ARTIFACT_PATH}"
 
 if curl -sf "${PKGLY_URL}${PROXY_ARTIFACT_PATH}" -o "$WORKSPACE/proxied.jar" && \
    assert_file_exists "$WORKSPACE/proxied.jar"; then
-    pass
+    PROXIED_HASH=$(sha256sum "$WORKSPACE/proxied.jar" | cut -d' ' -f1)
+    if [ "$PROXIED_HASH" = "$ORIGINAL_HASH" ]; then
+        pass
+    else
+        fail "Proxied artifact differs from original: original=$ORIGINAL_HASH, proxied=$PROXIED_HASH"
+    fi
 else
     record_output "$(curl -sf "${PKGLY_URL}${PROXY_ARTIFACT_PATH}" || echo "")"
-    fail "Failed to proxy artifact from Maven Central"
+    fail "Failed to proxy artifact from maven-hosted"
 fi
 
 # Test 9: Proxy caching verification
-print_test "Proxy: verify artifact is cached"
+print_test "Proxy: verify artifact is served from cache"
 
-# Download again and check it's still accessible
-if curl -sf "${PKGLY_URL}${PROXY_ARTIFACT_PATH}" -o "$WORKSPACE/proxied2.jar" && \
-   assert_file_exists "$WORKSPACE/proxied2.jar"; then
-    # Verify both downloads are identical
-    HASH1=$(sha256sum "$WORKSPACE/proxied.jar" | cut -d' ' -f1)
+MAVEN_REPOS=$(api_get "/api/repository/list" || echo "[]")
+MAVEN_HOSTED_REPO_ID=$(jq -r '.[] | select(.name=="maven-hosted") | .id' <<<"$MAVEN_REPOS" | head -n 1)
+DELETE_PAYLOAD=$(jq -n --arg path "$HOSTED_ARTIFACT_PATH" '{paths: [$path]}')
+DELETE_RESPONSE=$(api_delete "/api/repository/${MAVEN_HOSTED_REPO_ID}/packages" \
+    -H "Content-Type: application/json" \
+    -d "$DELETE_PAYLOAD" || true)
+UPSTREAM_STATUS=$(get_http_status "${PKGLY_URL}/repositories/${MAVEN_HOSTED_REPO}/${HOSTED_ARTIFACT_PATH}")
+
+if [ -z "$MAVEN_HOSTED_REPO_ID" ] || [ "$MAVEN_HOSTED_REPO_ID" = "null" ]; then
+    record_output "$MAVEN_REPOS"
+    fail "Failed to resolve maven-hosted repository"
+elif ! jq -e '.deleted >= 1' >/dev/null 2>&1 <<<"$DELETE_RESPONSE"; then
+    record_output "$DELETE_RESPONSE"
+    fail "Failed to remove upstream artifact"
+elif [ "$UPSTREAM_STATUS" != "404" ]; then
+    fail "Upstream artifact still reachable (status $UPSTREAM_STATUS)"
+elif curl -sf "${PKGLY_URL}${PROXY_ARTIFACT_PATH}" -o "$WORKSPACE/proxied2.jar" && \
+     assert_file_exists "$WORKSPACE/proxied2.jar"; then
     HASH2=$(sha256sum "$WORKSPACE/proxied2.jar" | cut -d' ' -f1)
-    if [ "$HASH1" = "$HASH2" ]; then
+    if [ "$HASH2" = "$ORIGINAL_HASH" ] && [ "$HASH2" = "$PROXIED_HASH" ]; then
         pass
     else
         fail "Cached artifact differs from original"
     fi
 else
-    fail "Failed to retrieve cached artifact"
+    fail "Failed to retrieve cached artifact after upstream removal"
 fi
 
 # Test 10: Authentication required for write
