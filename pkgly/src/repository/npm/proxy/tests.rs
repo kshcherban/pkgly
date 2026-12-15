@@ -778,3 +778,25 @@ async fn packument_tarballs_are_rewritten_to_standard_client_urls() {
         );
     }
 }
+
+#[tokio::test]
+async fn declared_version_wins_over_a_misleading_tarball_filename() {
+    let metadata = br#"{"versions":{"2.0.0":{"dist":{
+        "tarball":"https://registry.example/demo/-/demo-1.0.0.tgz","integrity":"sha512-Ag=="
+    }}}}"#;
+    let request = TarballRequest::parse(&StoragePath::from("demo/-/demo-1.0.0.tgz")).unwrap();
+    let declaration = tarball::declared_tarball(metadata, &request).unwrap();
+    let indexer = RecordingIndexer::default();
+    super::record_npm_proxy_cache_hit(
+        &indexer,
+        &request.cache_path(),
+        b"abc",
+        declaration.url.as_ref(),
+        Some(&declaration),
+    )
+    .await
+    .unwrap();
+    let recorded = indexer.recorded().await;
+    assert_eq!(recorded[0].version.as_deref(), Some("2.0.0"));
+    assert_eq!(recorded[0].upstream_digest.as_deref(), Some("sha512-Ag=="));
+}

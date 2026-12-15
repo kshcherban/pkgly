@@ -1124,8 +1124,9 @@ fn npm_proxy_meta_from_cache_path(
     declaration: Option<&tarball::DeclaredTarball>,
 ) -> Option<ProxyArtifactMeta> {
     let (package_name, file_name) = npm_package_components(path)?;
-    let version = super::utils::extract_version_from_file(&file_name, &package_name)
-        .or_else(|| declaration.map(|entry| entry.version.clone()))?;
+    let version = declaration
+        .map(|entry| entry.version.clone())
+        .or_else(|| super::utils::extract_version_from_file(&file_name, &package_name))?;
     let mut builder =
         ProxyArtifactMeta::builder(package_name.clone(), package_name.clone(), path.to_string())
             .version(version)
