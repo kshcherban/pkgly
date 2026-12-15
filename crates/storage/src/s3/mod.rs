@@ -3647,13 +3647,6 @@ impl Storage for S3Storage {
             prefix.push('/');
         }
 
-        let base_prefix = S3StorageInner::strip_repository_prefix(&repository, &prefix);
-        let base_prefix = if base_prefix.ends_with('/') {
-            base_prefix.to_string()
-        } else {
-            format!("{base_prefix}/")
-        };
-
         let (objects, prefixes) = self.list_directory_entries(&prefix).await?;
         let observed_at = Local::now().fixed_offset();
 
@@ -3670,8 +3663,7 @@ impl Storage for S3Storage {
             if S3StorageInner::is_hidden_file(&key) {
                 continue;
             }
-            let full_name = S3StorageInner::strip_repository_prefix(&repository, &key);
-            let Some(relative_name) = full_name.strip_prefix(&base_prefix) else {
+            let Some(relative_name) = key.strip_prefix(&prefix) else {
                 continue;
             };
             if relative_name.is_empty() {
@@ -3692,8 +3684,7 @@ impl Storage for S3Storage {
         }
 
         for prefix_entry in prefixes {
-            let full_name = S3StorageInner::strip_repository_prefix(&repository, &prefix_entry);
-            let Some(relative_name) = full_name.strip_prefix(&base_prefix) else {
+            let Some(relative_name) = prefix_entry.strip_prefix(&prefix) else {
                 continue;
             };
             let cleaned = relative_name.trim_end_matches('/');

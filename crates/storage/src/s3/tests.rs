@@ -3118,3 +3118,36 @@ async fn browse_child_counts_are_unknown_without_listing_children() {
     assert_eq!(server.take_requests().len(), 3);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn repository_root_lists_case_sensitive_python_aliases() {
+    use futures::StreamExt;
+
+    let repository = Uuid::new_v4();
+    let prefix = format!("{repository}/");
+    let listing = list_response_body_with_metadata(
+        &prefix,
+        &[],
+        &[&format!("{prefix}Demo_Pkg/"), &format!("{prefix}demo-pkg/")],
+        false,
+        None,
+    );
+    let server = MockS3Server::start(vec![
+        respond_response(not_found_response("NotFound")),
+        respond_list(listing.clone()),
+        respond_list(listing),
+    ])
+    .await;
+    let storage = build_s3_storage(&server.endpoint(), "mock-bucket");
+    let mut entries = storage
+        .stream_directory(repository, &StoragePath::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next().await {
+        names.push(entry.unwrap().unwrap().name);
+    }
+    assert_eq!(names, ["Demo_Pkg", "demo-pkg"]);
+    server.shutdown().await;
+}
