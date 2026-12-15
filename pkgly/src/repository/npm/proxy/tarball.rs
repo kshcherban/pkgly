@@ -161,13 +161,17 @@ pub(super) fn rewrite_manifest_tarball(
     }
 }
 
-/// Finds the upstream tarball URL the packument in `bytes` declares for the
-/// requested file: the `dist.tarball` of the requested version, or of any
-/// version whose tarball has the requested file name.
-pub(super) fn declared_tarball_url(bytes: &[u8], request: &TarballRequest) -> Option<Url> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DeclaredTarball {
+    pub version: String,
+    pub url: Option<Url>,
+    pub digest: Option<String>,
+}
+
+/// Resolve the URL and checksum from the same version, even for custom filenames.
+pub(super) fn declared_tarball(bytes: &[u8], request: &TarballRequest) -> Option<DeclaredTarball> {
     #[derive(Deserialize)]
     struct Document {
-        #[serde(default)]
         versions: HashMap<String, Version>,
     }
     #[derive(Deserialize)]
@@ -177,25 +181,39 @@ pub(super) fn declared_tarball_url(bytes: &[u8], request: &TarballRequest) -> Op
     #[derive(Deserialize)]
     struct Dist {
         tarball: Option<String>,
-    }
-    fn tarball_of(version: &Version) -> Option<Url> {
-        Url::parse(version.dist.as_ref()?.tarball.as_deref()?).ok()
+        integrity: Option<String>,
+        shasum: Option<String>,
     }
 
     let document: Document = serde_json::from_slice(bytes).ok()?;
-    if let Some(url) = request
+    let (version, entry) = request
         .version
         .as_ref()
-        .and_then(|version| document.versions.get(version))
-        .and_then(tarball_of)
-    {
-        return Some(url);
-    }
-    document
-        .versions
-        .values()
-        .filter_map(tarball_of)
-        .find(|url| tarball_file_name(url).as_deref() == Some(request.file.as_str()))
+        .and_then(|version| document.versions.get_key_value(version))
+        .or_else(|| {
+            document.versions.iter().find(|(_, entry)| {
+                entry
+                    .dist
+                    .as_ref()
+                    .and_then(|dist| dist.tarball.as_deref())
+                    .and_then(|url| Url::parse(url).ok())
+                    .and_then(|url| tarball_file_name(&url))
+                    .as_deref()
+                    == Some(&request.file)
+            })
+        })?;
+    let dist = entry.dist.as_ref()?;
+    let digest = [dist.integrity.as_deref(), dist.shasum.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(DeclaredTarball {
+        version: version.clone(),
+        url: dist.tarball.as_ref().and_then(|url| Url::parse(url).ok()),
+        digest,
+    })
 }
 
 /// `<route>/<name>/-/<file>`: the tarball location every npm registry serves.

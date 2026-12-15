@@ -107,10 +107,12 @@ impl DBPackageFile {
                 package = EXCLUDED.package,
                 name = EXCLUDED.name,
                 path = EXCLUDED.path,
-                size_bytes = EXCLUDED.size_bytes,
+                size_bytes = CASE WHEN EXCLUDED.size_bytes = 0 AND EXCLUDED.content_digest IS NULL
+                    AND package_files.content_digest IS NOT NULL THEN package_files.size_bytes
+                    ELSE EXCLUDED.size_bytes END,
                 referenced_size_bytes = EXCLUDED.referenced_size_bytes,
-                content_digest = EXCLUDED.content_digest,
-                upstream_digest = EXCLUDED.upstream_digest,
+                content_digest = COALESCE(EXCLUDED.content_digest, package_files.content_digest),
+                upstream_digest = COALESCE(EXCLUDED.upstream_digest, package_files.upstream_digest),
                 modified_at = EXCLUDED.modified_at,
                 updated_at = NOW(),
                 deleted_at = NULL
@@ -140,8 +142,16 @@ impl DBPackageFile {
         .bind(input.path)
         .bind(input.size_bytes.max(0))
         .bind(input.referenced_size_bytes.filter(|size| *size > 0))
-        .bind(input.content_digest)
-        .bind(input.upstream_digest)
+        .bind(
+            input
+                .content_digest
+                .filter(|digest| !digest.trim().is_empty()),
+        )
+        .bind(
+            input
+                .upstream_digest
+                .filter(|digest| !digest.trim().is_empty()),
+        )
         .bind(input.modified_at)
         .fetch_one(database)
         .await
@@ -430,6 +440,21 @@ fn sort_expression(sort_by: PackageFileSortBy) -> &'static str {
 }
 
 fn build_upsert_input(project: &DBProject, version: &DBProjectVersion) -> PackageFileUpsertInput {
+    if let Some(archive) = &version.extra.npm_archive {
+        return PackageFileUpsertInput {
+            repository_id: version.repository_id,
+            project_id: Some(project.id),
+            project_version_id: Some(version.id),
+            package: project.key.clone(),
+            name: version.version.clone(),
+            path: version.path.clone(),
+            size_bytes: archive.size as i64,
+            referenced_size_bytes: None,
+            content_digest: normalize_digest(Some(&archive.sha256)),
+            upstream_digest: None,
+            modified_at: version.updated_at,
+        };
+    }
     if let Some(proxy_meta) = version.extra.0.proxy_artifact() {
         let path = proxy_meta.cache_path;
         let name = proxy_meta
@@ -446,7 +471,7 @@ fn build_upsert_input(project: &DBProject, version: &DBProjectVersion) -> Packag
             path,
             size_bytes: proxy_meta.size.unwrap_or_default() as i64,
             referenced_size_bytes: None,
-            content_digest: None,
+            content_digest: normalize_digest(proxy_meta.content_digest.as_deref()),
             upstream_digest: normalize_digest(proxy_meta.upstream_digest.as_deref()),
             modified_at,
         };
@@ -468,6 +493,8 @@ fn build_upsert_input(project: &DBProject, version: &DBProjectVersion) -> Packag
     } else if let Some(metadata) = parse_extra::<PythonPackageMetadata>(version) {
         if metadata.filename.contains('/') {
             path = metadata.filename.clone();
+        } else if metadata.normalized_name.is_some() {
+            path = format!("{}/{}", path.trim_end_matches('/'), metadata.filename);
         }
         name = metadata.filename;
         content_digest = normalize_digest(metadata.sha256.as_deref());
@@ -539,14 +566,42 @@ fn extract_digest(version: &DBProjectVersion) -> Option<String> {
 }
 
 fn normalize_digest(value: Option<&str>) -> Option<String> {
-    let trimmed = value?.trim();
-    if trimmed.is_empty() {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+    use std::fmt::Write;
+
+    let value = value?.trim();
+    if value.is_empty() {
         return None;
     }
-    if trimmed.contains(':') {
-        return Some(trimmed.to_string());
+    if let Some((algorithm, hash)) = value.split_once(':') {
+        if hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Some(format!("{algorithm}:{}", hash.to_ascii_lowercase()));
+        }
+    } else if let Some((algorithm, encoded)) = value.split_once('-') {
+        if matches!(algorithm, "sha512" | "sha384" | "sha256" | "sha1")
+            && !encoded.is_empty()
+            && let Ok(bytes) = STANDARD
+                .decode(encoded)
+                .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        {
+            let mut digest = format!("{algorithm}:");
+            for byte in bytes {
+                write!(digest, "{byte:02x}").ok()?;
+            }
+            return Some(digest);
+        }
+    } else if value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let algorithm = match value.len() {
+            40 => "sha1",
+            64 => "sha256",
+            _ => return Some(value.to_owned()),
+        };
+        return Some(format!("{algorithm}:{}", value.to_ascii_lowercase()));
     }
-    Some(format!("sha256:{trimmed}"))
+    Some(value.to_owned())
 }
 
 fn file_name_from_path(path: &str, fallback: &str) -> String {

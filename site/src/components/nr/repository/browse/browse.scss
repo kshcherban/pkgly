@@ -1,11 +1,11 @@
 @use "@/assets/styles/theme.scss" as *;
 
 .browse__row {
-  cursor: pointer;
   border-bottom: 1px solid rgba(0, 0, 0, 0.05);
   background: var(--nr-background-primary);
 
-  &:hover {
+  &[role="button"]:hover {
+    cursor: pointer;
     background: rgba(76, 110, 245, 0.08);
   }
 

@@ -3,8 +3,8 @@
     class="browse__row browse__row--file"
     :data-testid="`browse-row-file-${props.file.name}`"
     data-type="file"
-    role="button"
-    tabindex="0"
+    :role="repositoryURL ? 'button' : undefined"
+    :tabindex="repositoryURL ? 0 : undefined"
     @click="activate"
     @keyup.enter.prevent="activate"
     @keyup.space.prevent="activate">

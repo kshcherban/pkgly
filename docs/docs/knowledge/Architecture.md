@@ -102,6 +102,12 @@ Readers retain fallback access to both previous metadata cache layouts, includin
 - Vue components under `site/`: repository type configs (`types/<repo>/`), helper views, admin panel integration.
 - `site/src/types/repository.ts`: registry of repository types/config components used in UI when creating/managing repositories.
 
+### Browse downloads and directory counts
+
+Browse lists storage entries for the selected repository. Virtual repositories resolve requests through members and do not combine member storage trees. Both file clicks and **Download Selected** use `createBrowseFileRoute` to build registry URLs. Hosted npm tarballs use `name/-/file.tgz` (including the scope when present), Cargo archives use `api/v1/crates/name/version/download`, and Go proxy requests omit the `go-proxy-cache/` prefix. Internal npm metadata cache files and legacy Go cache keys have no direct download action. Registry access checks are unchanged.
+
+In HTTP and WebSocket directory entries, `number_of_files` is a number when measured, including zero for an empty local directory. S3 child prefixes return `null` because the parent listing does not include child counts. Browse leaves these details blank without making additional requests. The WebSocket `OpenedDirectory` total remains numeric.
+
 ## Build/Test Notes
 - Rust workspace managed via Cargo; `cargo build` requires system `pkg-config` + OpenSSL headers (`libssl-dev`/`openssl-devel`).
 - Maven models and XML parsing come from the pinned `maven-rs` fork with default features disabled. Pkgly does not enable its optional `editor` feature, so `edit-xml` is absent from Pkgly's dependency graph and lockfile.

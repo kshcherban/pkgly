@@ -117,6 +117,9 @@ pub enum ProjectState {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema, Default)]
 #[serde(default)]
 pub struct VersionData {
+    /// Measured npm tarball data outside the publisher-controlled manifest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub npm_archive: Option<NpmArchive>,
     pub documentation_url: Option<String>,
     pub website: Option<String>,
     #[serde(default)]
@@ -126,6 +129,13 @@ pub struct VersionData {
     pub licence: Option<Licence>,
     pub extra: Option<Value>,
 }
+/// Measurements taken from a decoded npm attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+pub struct NpmArchive {
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// Author of the project
 ///
 /// All data is optional as artifact types may not have all the data

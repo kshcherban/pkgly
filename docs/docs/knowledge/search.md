@@ -85,6 +85,36 @@ X-Pkgly-Warning: Repositories awaiting indexing: docker-proxy
   - `/api/repository/<id>/packages`
 - SRE dashboards should alert when warnings cross your tolerated threshold (e.g., more than 5 repositories returning warnings for >15 minutes).
 
+### Backfill hosted archive sizes and digests
+
+Hosted Python, npm and NuGet uploads record the archive byte count and lowercase SHA-256 in version metadata. The Packages tab shows the stored byte count and a `sha256:` digest. Python checks the optional Twine `sha256_digest` before saving and returns HTTP 400 on a mismatch. Each additional Python distribution for the same release gets its own catalog row. npm measures the decoded tarball and NuGet measures the complete `.nupkg`.
+
+For existing releases, run the following command once per hosted repository. Use the server configuration, database access and storage credentials. Local storage must be mounted at the same path. Replace the example UUID with the repository ID.
+
+```bash
+pkgly search backfill --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-0000-0000-000000000001
+```
+
+After upgrading from the initial archive measurement build, rerun this command for **every hosted Python and npm repository**, including previously backfilled repositories. Pause writes and package deletion during the scan. No SQL migration or additional NuGet scan is needed for this upgrade.
+
+- Python lists the repository root once to find legacy package spellings and looks up each release under its actual storage paths. It repairs folder rows and catalogs each distribution by its full file path. Deleting one distribution from Packages leaves siblings available in Packages and the Simple index. The last deletion removes the release.
+- npm stores server measurements in `project_versions.extra.npm_archive`, separate from the manifest in `extra.extra`. Budget for one full tarball read per unmigrated version. Only when both old manifest values exactly match the measured size and SHA-256 does the scan remove the pair from the manifest. A publisher-supplied identical pair is indistinguishable on those legacy rows. Previously overwritten publisher values cannot be recovered from the archive measurements. New uploads preserve all publisher fields.
+- For local storage and S3, the scan streams incomplete archives and fills missing catalog values. Completed entries are skipped on reruns.
+
+The command reports failed versions and exits with a nonzero status if any failed. Resolve missing files or storage access errors and rerun the same command. Completed archives retain their values. Refresh **Packages** to verify **Size** and **Blob Digest**. No separate reindex is needed. Hosted reindexing reads version metadata and does not scan storage.
+
+### npm proxy catalog
+
+The npm registry API lists available versions from the cached package document (packument). Packages, global search and retention only use catalog entries for downloaded tarballs. Fetching a packument alone creates no file entries. A tarball download records its compressed byte count and SHA-256. The catalog prefers the matched declaration’s version over a version parsed from a custom tarball filename. It stores that version’s `dist.integrity` or fallback `dist.shasum` separately as the upstream digest. The Packages view prefers the measured SHA-256. SRI digests are displayed in `algorithm:hex` form.
+
+To reconcile a proxy populated by earlier releases, run this command once per npm proxy with the server configuration and storage access. Replace the example ID with the proxy repository UUID.
+
+```bash
+pkgly search reindex npm-proxy --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-0000-0000-000000000001
+```
+
+This checks each known path in local storage or S3 and removes stale file listings while keeping version metadata. It reads cached archives that lack a measured digest and looks for upstream checksums in locally cached packuments. It never downloads missing archives from the registry. Repeating the command checks the paths again and skips hashing archives with a recorded digest.
+
 ### Reindex tooling
 Current CLI coverage:
 

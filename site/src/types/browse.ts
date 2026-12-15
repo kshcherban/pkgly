@@ -16,7 +16,7 @@ export interface RawFile {
 }
 export interface RawDirectory {
   name: string;
-  number_of_files: number;
+  number_of_files: number | null;
 }
 export interface StreamBrowseHeader {
   number_of_files: number;

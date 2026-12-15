@@ -638,11 +638,14 @@ pub async fn upsert_proxy_metadata(
 }
 
 fn version_data_from_package(package: &ParsedNugetPackage) -> Result<VersionData, NugetError> {
+    let mut metadata = serde_json::to_value(&package.metadata)?;
+    crate::repository::hosted::HostedFile::from_bytes(&package.nupkg_bytes)
+        .fill_missing(&mut metadata);
     Ok(VersionData {
         description: package.metadata.description.clone(),
         website: package.metadata.project_url.clone(),
         authors: nuget_authors(&package.metadata.authors),
-        extra: Some(serde_json::to_value(&package.metadata)?),
+        extra: Some(metadata),
         ..Default::default()
     })
 }

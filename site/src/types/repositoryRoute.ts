@@ -8,6 +8,7 @@ export interface RepositoryRouteTarget {
 
 export interface BrowseFileRouteTarget extends RepositoryRouteTarget {
   repository_type?: string;
+  repository_kind?: string | null;
 }
 
 export function createRepositoryRoute(
@@ -69,8 +70,38 @@ export function createBrowseFileRoute(
   currentPath: string,
   fileName: string,
 ): string | null {
-  if (repository.repository_type?.toLowerCase() === "docker") {
+  const format = repository.repository_type?.toLowerCase();
+  const kind = repository.repository_kind?.toLowerCase();
+  if (format === "docker") {
     return createDockerBrowseFileRoute(repository, currentPath, fileName);
   }
-  return createRepositoryRoute(repository, buildRelativeFilePath(currentPath, fileName));
+  const directory = normalizeRoute(currentPath);
+  const path = buildRelativeFilePath(currentPath, fileName);
+  if (format === "npm" && kind === "proxy") {
+    // Packument cache documents are internal, not registry download paths.
+    return /^(metadata|metadata-v2)\//.test(path) ? null : createRepositoryRoute(repository, path);
+  }
+  if (format === "npm" && (kind === "hosted" || !kind)) {
+    // Missing npm config defaults to hosted. Preserve older proxy links without a kind.
+    const parts = directory.split("/");
+    const version = parts.pop();
+    const name = parts[parts.length - 1];
+    const scoped = parts[0]?.startsWith("@");
+    if (parts.length === (scoped ? 2 : 1) && fileName === `${name}-${version}.tgz`) {
+      return createRepositoryRoute(repository, `${parts.join("/")}/-/${fileName}`);
+    }
+    return kind ? null : createRepositoryRoute(repository, path);
+  }
+  if (format === "cargo" && directory.startsWith("crates/")) {
+    const [, name, version, extra] = directory.split("/");
+    return name && version && extra === undefined && fileName === `${name}-${version}.crate`
+      ? createRepositoryRoute(repository, `api/v1/crates/${name}/${version}/download`)
+      : null;
+  }
+  if (format === "go" && kind === "proxy" && path.startsWith("go-proxy-cache/")) {
+    const route = path.slice("go-proxy-cache/".length);
+    // Legacy colon-separated keys are not module request paths.
+    return route.includes(":") ? null : createRepositoryRoute(repository, route);
+  }
+  return createRepositoryRoute(repository, path);
 }

@@ -83,7 +83,8 @@ fn npm_tarball_path() -> StoragePath {
 #[test]
 fn npm_proxy_meta_from_cache_path_parses_scoped_tarball() {
     let path = npm_tarball_path();
-    let meta = super::npm_proxy_meta_from_cache_path(&path, 4096, None).expect("metadata");
+    let meta =
+        super::npm_proxy_meta_from_cache_path(&path, &[0; 4096], None, None).expect("metadata");
     assert_eq!(meta.package_name, "@scope/package");
     assert_eq!(meta.package_key, "@scope/package");
     assert_eq!(meta.version.as_deref(), Some("1.2.3"));
@@ -94,7 +95,8 @@ fn npm_proxy_meta_from_cache_path_parses_scoped_tarball() {
 #[test]
 fn npm_proxy_meta_from_cache_path_handles_unscoped_tarball() {
     let path = StoragePath::from("packages/left-pad/left-pad-1.3.0.tgz");
-    let meta = super::npm_proxy_meta_from_cache_path(&path, 1024, None).expect("metadata");
+    let meta =
+        super::npm_proxy_meta_from_cache_path(&path, &[0; 1024], None, None).expect("metadata");
     assert_eq!(meta.package_name, "left-pad");
     assert_eq!(meta.package_key, "left-pad");
     assert_eq!(meta.version.as_deref(), Some("1.3.0"));
@@ -107,61 +109,6 @@ fn npm_proxy_key_from_cache_path_parses_scoped_tarball() {
     assert_eq!(key.package_key, "@scope/package");
     assert_eq!(key.version.as_deref(), Some("1.2.3"));
     assert_eq!(key.cache_path, Some(path.to_string()));
-}
-
-#[tokio::test]
-async fn metadata_cache_hit_indexes_versions_without_prefetching_tarballs() {
-    let metadata = r#"{
-        "name": "left-pad",
-        "versions": {
-            "1.0.0": {
-                "version": "1.0.0",
-                "dist": {
-                    "tarball": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
-                    "integrity": "sha512-deadbeef"
-                }
-            },
-            "2.0.0": {
-                "version": "2.0.0",
-                "dist": {
-                    "tarball": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz"
-                }
-            }
-        }
-    }"#;
-
-    let indexer = RecordingIndexer::default();
-
-    super::record_npm_metadata_cache_hit(&indexer, metadata.as_bytes())
-        .await
-        .expect("metadata indexed");
-
-    let mut recorded = indexer.recorded().await;
-    recorded.sort_by(|a, b| a.version.cmp(&b.version));
-
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].package_key, "left-pad");
-    assert_eq!(recorded[0].version.as_deref(), Some("1.0.0"));
-    assert_eq!(
-        recorded[0].cache_path,
-        "packages/left-pad/left-pad-1.0.0.tgz"
-    );
-    assert_eq!(
-        recorded[0].upstream_url.as_deref(),
-        Some("https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz")
-    );
-    assert_eq!(
-        recorded[0].upstream_digest.as_deref(),
-        Some("sha512-deadbeef")
-    );
-
-    assert_eq!(recorded[1].version.as_deref(), Some("2.0.0"));
-    assert_eq!(
-        recorded[1].cache_path,
-        "packages/left-pad/left-pad-2.0.0.tgz"
-    );
-
-    // Tarballs are *not* prefetched from metadata; only indexed.
 }
 
 #[tokio::test]
@@ -746,12 +693,8 @@ fn cache_path_keeps_canonical_package_paths() {
     assert_eq!(cache_path_for_npm_proxy(&path), Some(path));
 }
 
-/// A packument and the tarballs it lists must be cataloged under the same
-/// package key and cache path. When they disagreed (the tarball URL carried an
-/// upstream path prefix), the first download of every version collided on the
-/// `(repository_id, LOWER(path))` unique index and answered 500.
 #[tokio::test]
-async fn metadata_and_tarball_indexing_agree_for_prefixed_upstream_tarballs() {
+async fn prefixed_tarballs_use_the_real_package_key_and_stored_bytes() {
     let metadata = br#"{
         "name": "vite",
         "versions": {
@@ -762,26 +705,35 @@ async fn metadata_and_tarball_indexing_agree_for_prefixed_upstream_tarballs() {
         }
     }"#;
     let indexer = RecordingIndexer::default();
-    super::record_npm_metadata_cache_hit(&indexer, metadata)
-        .await
-        .expect("metadata indexed");
-
     for request in [
         "vite/-/vite-8.4.0.tgz",
         "vite/-/vite-8.4.1.tgz",
         "javascript-upstream/vite/-/vite-8.4.1.tgz",
     ] {
         let cache_path = cache_path_for_npm_proxy(&StoragePath::from(request)).expect("cache path");
-        super::record_npm_proxy_cache_hit(&indexer, &cache_path, 10, None)
-            .await
-            .expect("tarball indexed");
+        let request = TarballRequest::parse(&StoragePath::from(request)).unwrap();
+        let declared = tarball::declared_tarball(metadata, &request).unwrap();
+        super::record_npm_proxy_cache_hit(
+            &indexer,
+            &cache_path,
+            b"abc",
+            declared.url.as_ref(),
+            Some(&declared),
+        )
+        .await
+        .expect("tarball indexed");
     }
 
     let recorded = indexer.recorded().await;
-    assert_eq!(recorded.len(), 5);
+    assert_eq!(recorded.len(), 3);
     for meta in &recorded {
         let version = meta.version.as_deref().expect("version");
         assert_eq!(meta.package_key, "vite");
+        assert_eq!(meta.size, Some(3));
+        assert_eq!(
+            meta.content_digest.as_deref(),
+            Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
         assert_eq!(meta.cache_path, format!("packages/vite/vite-{version}.tgz"));
     }
 }
@@ -825,4 +777,26 @@ async fn packument_tarballs_are_rewritten_to_standard_client_urls() {
             format!("https://pkgly.test/repositories/main-s3/npm-proxy/vite/-/vite-{version}.tgz")
         );
     }
+}
+
+#[tokio::test]
+async fn declared_version_wins_over_a_misleading_tarball_filename() {
+    let metadata = br#"{"versions":{"2.0.0":{"dist":{
+        "tarball":"https://registry.example/demo/-/demo-1.0.0.tgz","integrity":"sha512-Ag=="
+    }}}}"#;
+    let request = TarballRequest::parse(&StoragePath::from("demo/-/demo-1.0.0.tgz")).unwrap();
+    let declaration = tarball::declared_tarball(metadata, &request).unwrap();
+    let indexer = RecordingIndexer::default();
+    super::record_npm_proxy_cache_hit(
+        &indexer,
+        &request.cache_path(),
+        b"abc",
+        declaration.url.as_ref(),
+        Some(&declaration),
+    )
+    .await
+    .unwrap();
+    let recorded = indexer.recorded().await;
+    assert_eq!(recorded[0].version.as_deref(), Some("2.0.0"));
+    assert_eq!(recorded[0].upstream_digest.as_deref(), Some("sha512-Ag=="));
 }

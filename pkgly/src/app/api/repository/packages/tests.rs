@@ -686,6 +686,7 @@ fn normalize_catalog_paths_skips_empty_paths() {
 mod catalog_db_tests {
     mod go_deletion;
     mod helm_deletion;
+    mod hosted_file;
     mod version_deletion;
 
     use super::*;

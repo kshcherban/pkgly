@@ -217,14 +217,15 @@ impl NPMHostedRegistry {
         let fallback = load_tags(project.id, &self.site.database).await?;
         let mut version_path = project_path;
         version_path.push_mut(&data.version);
-        self.create_version_if_missing(publisher, &version_path, &project, data)
-            .await?;
-
         let mut tarball_path = version_path.clone();
         tarball_path.push_mut(file);
         info!(%file, attachment.size_bytes = attachment.len(), "Saving attachment");
+        let archive = crate::repository::hosted::HostedFile::from_bytes(&attachment);
         self.storage
             .save_file(self.id, FileContent::Content(attachment), &tarball_path)
+            .await?;
+
+        self.record_version(publisher, &version_path, &project, data, &archive)
             .await?;
 
         let mut tx = self.site.database.begin().await?;

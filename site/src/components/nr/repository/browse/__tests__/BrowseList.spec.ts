@@ -41,6 +41,59 @@ describe("BrowseList.vue", () => {
     vi.restoreAllMocks();
   });
 
+  it("uses the scoped npm tarball URL for both click and selected downloads", async () => {
+    const name = "example-sdk-0.1.0.tgz";
+    const url = `http://localhost:3000/repositories/main-s3/npm-private/@org/example-sdk/-/${name}`;
+    const wrapper = mount(BrowseList, {
+      props: {
+        files: [
+          {
+            type: "File",
+            value: {
+              name,
+              mime_type: "application/gzip",
+              file_size: 42,
+              modified: repository.updated_at,
+              created: repository.created_at,
+            },
+          },
+        ],
+        totalFiles: 1,
+        currentPath: "@org/example-sdk/0.1.0",
+        repository: {
+          ...repository,
+          storage_name: "main-s3",
+          name: "npm-private",
+          repository_type: "npm",
+        },
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    await wrapper.get(`[data-testid="browse-row-file-${name}"]`).trigger("click");
+    expect(openSpy).toHaveBeenCalledWith(url, "_blank");
+    await wrapper.get(`[data-testid="browse-select-file-${name}"]`).setValue(true);
+    await wrapper.get('[data-testid="browse-download-selected"]').trigger("click");
+    await flushPromises();
+    expect(createdLinks[0].href).toBe(url);
+  });
+
+  it("hides unknown directory counts and keeps measured counts including zero", () => {
+    const wrapper = mount(BrowseList, {
+      props: {
+        files: [null, 0, 1, 2].map((number_of_files, index) => ({
+          type: "Directory" as const,
+          value: { name: `folder-${index}`, number_of_files },
+        })),
+        totalFiles: 4,
+        currentPath: "",
+        repository,
+      },
+      global: { stubs: { "font-awesome-icon": true } },
+    });
+    const cells = wrapper.findAll(".browse__row--directory .browse__cell--meta");
+    expect(cells.map((cell) => cell.text())).toEqual(["", "0 items", "1 item", "2 items"]);
+  });
+
   it("downloads only the selected files", async () => {
     const wrapper = mount(BrowseList, {
       props: {
@@ -180,6 +233,11 @@ describe("BrowseList.vue", () => {
     await wrapper.get('[data-testid="browse-download-selected"]').trigger("click");
     await flushPromises();
 
+    const internal = wrapper.get('[data-testid="browse-row-file-18.nr-docker-tagmeta"]');
+    expect(internal.attributes("role")).toBeUndefined();
+    expect(internal.attributes("tabindex")).toBeUndefined();
+    await internal.trigger("click");
+    expect(openSpy).not.toHaveBeenCalled();
     expect(createdLinks).toHaveLength(2);
     expect(createdLinks.map((link) => link.download)).toEqual(["18", "sha256:abcd"]);
     expect(createdLinks.map((link) => link.href)).toEqual([

@@ -26,7 +26,7 @@ impl PythonPackagePathInfo {
     }
 
     pub fn version_storage_path(&self) -> String {
-        format!("{}/{}", self.project_key(), self.version)
+        format!("{}/{}", self.package, self.version)
     }
 }
 

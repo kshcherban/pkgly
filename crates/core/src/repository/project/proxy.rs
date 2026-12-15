@@ -25,6 +25,9 @@ pub struct ProxyArtifactMeta {
     pub package_key: String,
     pub version: Option<String>,
     pub cache_path: String,
+    /// Digest measured from the cached bytes, independent of upstream claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
     pub upstream_digest: Option<String>,
     pub upstream_url: Option<String>,
     pub size: Option<u64>,
@@ -109,6 +112,7 @@ impl ProxyArtifactMetaBuilder {
             package_key: self.package_key,
             version: self.version,
             cache_path: self.cache_path,
+            content_digest: None,
             upstream_digest: self.upstream_digest,
             upstream_url: self.upstream_url,
             size: self.size,

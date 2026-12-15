@@ -43,6 +43,30 @@ describe("repositoryRoute", () => {
     ).toBeNull();
   });
 
+  it.each([
+    ["npm", null, "@org/demo/1.0.0", "demo-1.0.0.tgz", "@org/demo/-/demo-1.0.0.tgz"],
+    ["npm", "proxy", "@org/demo/-", "demo-1.0.0.tgz", "@org/demo/-/demo-1.0.0.tgz"],
+    ["npm", "hosted", "/demo/1.0.0-beta.1/", "demo-1.0.0-beta.1.tgz", "demo/-/demo-1.0.0-beta.1.tgz"],
+    ["npm", "hosted", "packages/1.0.0", "packages-1.0.0.tgz", "packages/-/packages-1.0.0.tgz"],
+    ["npm", "proxy", "packages/@org/demo", "demo-1.0.0.tgz", "packages/@org/demo/demo-1.0.0.tgz"],
+    ["npm", "proxy", "metadata-v2/packages/demo", "document.json", null],
+    ["npm", "hosted", "demo/1.0.0", "demo-2.0.0.tgz", null],
+    ["npm", "hosted", "demo/1.0.0", "internal.json", null],
+    ["cargo", "hosted", "crates/demo/1.0.0", "demo-1.0.0.crate", "api/v1/crates/demo/1.0.0/download"],
+    ["cargo", "hosted", "crates/demo/1.0.0/extra", "demo-1.0.0.crate", null],
+    ["cargo", "hosted", "index/de/mo", "demo", "index/de/mo/demo"],
+    ["go", "proxy", "go-proxy-cache/example.org/demo/@v", "v1.0.0.zip", "example.org/demo/@v/v1.0.0.zip"],
+    ["go", "proxy", "go-proxy-cache/zip:example.org", "demo:v1.0.0", null],
+    ["go", "hosted", "example.org/demo/@v", "v1.0.0.zip", "example.org/demo/@v/v1.0.0.zip"],
+    ["python", "hosted", "demo/1", "demo.whl", "demo/1/demo.whl"],
+    ["nuget", "hosted", "v3/flatcontainer/demo/1", "demo.1.nupkg", "v3/flatcontainer/demo/1/demo.1.nupkg"],
+  ] as const)("routes %s %s %s/%s", (repository_type, repository_kind, path, file, expected) => {
+    const repository = { storage_name: "s3", name: "repo", repository_type, repository_kind };
+    expect(createBrowseFileRoute(repository, path, file)).toBe(
+      expected === null ? null : `http://localhost:3000/repositories/s3/repo/${expected}`,
+    );
+  });
+
   it("passes through non-Docker browse paths", () => {
     expect(
       createBrowseFileRoute(

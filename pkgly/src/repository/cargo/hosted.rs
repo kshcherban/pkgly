@@ -530,6 +530,7 @@ impl CargoHosted {
         };
 
         let version_data = VersionData {
+            npm_archive: None,
             documentation_url: payload.metadata.documentation.clone(),
             website: payload.metadata.homepage.clone(),
             authors,

@@ -70,7 +70,10 @@ impl DirectoryListStream for EmptyDirectoryListStream {
 }
 impl DirectoryListStream for VecDirectoryListStream {
     fn number_of_files(&self) -> u64 {
-        self.directory_meta.file_type().file_count
+        self.directory_meta
+            .file_type()
+            .file_count
+            .unwrap_or_default()
     }
 }
 #[derive(Debug)]

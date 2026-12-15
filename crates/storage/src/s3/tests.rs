@@ -2075,7 +2075,7 @@ async fn get_file_information_paginates_virtual_directory_and_counts_all_entries
         .expect("directory lookup should succeed")
         .expect("directory should exist");
     match meta.file_type {
-        super::FileType::Directory(directory) => assert_eq!(directory.file_count, 3),
+        super::FileType::Directory(directory) => assert_eq!(directory.file_count, Some(3)),
         other => panic!("expected directory metadata, got {other:?}"),
     }
     let requests = server.take_requests();
@@ -3075,5 +3075,79 @@ async fn staged_finalization_does_not_block_unrelated_uploads() {
         .await
         .expect("finalize task joins")
         .expect("finalization succeeds");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn browse_child_counts_are_unknown_without_listing_children() {
+    use crate::streaming::DirectoryListStream;
+    use futures::StreamExt;
+    use nr_core::repository::browse::BrowseFile;
+
+    let repository = Uuid::new_v4();
+    let prefix = format!("{repository}/dir/");
+    let listing = list_response_body_with_metadata(
+        &prefix,
+        &[],
+        &[&format!("{prefix}one/"), &format!("{prefix}two/")],
+        false,
+        None,
+    );
+    let server = MockS3Server::start(vec![
+        respond_response(not_found_response("NotFound")),
+        respond_list(listing.clone()),
+        respond_list(listing),
+    ])
+    .await;
+    let storage = build_s3_storage(&server.endpoint(), "mock-bucket");
+    let mut stream = storage
+        .stream_directory(repository, &StoragePath::from("dir"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream.number_of_files(), 2);
+    for name in ["one", "two"] {
+        let entry = BrowseFile::from(stream.next().await.unwrap().unwrap().unwrap());
+        assert_eq!(
+            serde_json::to_value(entry).unwrap(),
+            serde_json::json!({
+                "type": "Directory", "value": {"name": name, "number_of_files": null}
+            })
+        );
+    }
+    assert_eq!(server.take_requests().len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn repository_root_lists_case_sensitive_python_aliases() {
+    use futures::StreamExt;
+
+    let repository = Uuid::new_v4();
+    let prefix = format!("{repository}/");
+    let listing = list_response_body_with_metadata(
+        &prefix,
+        &[],
+        &[&format!("{prefix}Demo_Pkg/"), &format!("{prefix}demo-pkg/")],
+        false,
+        None,
+    );
+    let server = MockS3Server::start(vec![
+        respond_response(not_found_response("NotFound")),
+        respond_list(listing.clone()),
+        respond_list(listing),
+    ])
+    .await;
+    let storage = build_s3_storage(&server.endpoint(), "mock-bucket");
+    let mut entries = storage
+        .stream_directory(repository, &StoragePath::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next().await {
+        names.push(entry.unwrap().unwrap().name);
+    }
+    assert_eq!(names, ["Demo_Pkg", "demo-pkg"]);
     server.shutdown().await;
 }

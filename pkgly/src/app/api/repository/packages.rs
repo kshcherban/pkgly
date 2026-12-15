@@ -1215,6 +1215,79 @@ pub struct PackageDeleteResponse {
     pub rejected: Vec<String>,
 }
 
+// Lock the release before choosing a successor so simultaneous deletes cannot
+// promote a distribution that the other transaction just removed.
+async fn remove_python_distribution(
+    db: &PgPool,
+    repository: Uuid,
+    path: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let version: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT v.id, v.extra->'extra'->>'filename' FROM project_versions v
+         WHERE v.repository_id=$1 AND v.extra->'extra'->>'filename' IS NOT NULL
+         AND (v.path=$3 OR EXISTS (SELECT 1 FROM package_files f
+              WHERE f.project_version_id=v.id AND f.path=$2))
+         FOR UPDATE OF v",
+    )
+    .bind(repository)
+    .bind(path)
+    .bind(path.rsplit_once('/').map(|(dir, _)| dir))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, primary)) = version else {
+        return Ok(false);
+    };
+    let removed = sqlx::query("DELETE FROM package_files WHERE project_version_id=$1 AND path=$2")
+        .bind(id)
+        .bind(path)
+        .execute(&mut *tx)
+        .await?;
+    if removed.rows_affected() == 0 {
+        // The file was not a distribution. Do not strip its filename and delete the release.
+        return Ok(true);
+    }
+    update_python_primary(&mut tx, id, primary.as_str(), path).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn update_python_primary(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    primary: &str,
+    path: &str,
+) -> Result<(), sqlx::Error> {
+    let sibling: Option<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT name,path,size_bytes,content_digest FROM package_files
+         WHERE project_version_id=$1 AND deleted_at IS NULL ORDER BY path LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((name, file, size, digest)) = sibling {
+        if path.rsplit('/').next() == Some(primary) {
+            let directory = file.rsplit_once('/').map_or(file.as_str(), |(dir, _)| dir);
+            let sha256 = digest.as_deref().map(|s| s.trim_start_matches("sha256:"));
+            sqlx::query(
+                "UPDATE project_versions SET path=$2, updated_at=NOW(),
+                extra=jsonb_set(extra,'{extra}',(extra->'extra') || $3) WHERE id=$1",
+            )
+            .bind(id)
+            .bind(directory)
+            .bind(serde_json::json!({"filename":name,"size":size,"sha256":sha256}))
+            .execute(&mut *tx)
+            .await?;
+        }
+    } else {
+        sqlx::query("DELETE FROM project_versions WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn delete_cached_package_paths(
     site: &Pkgly,
     repository: DynRepository,
@@ -1399,7 +1472,40 @@ pub async fn delete_cached_package_paths(
                     .get_file_information(repository.id(), &storage_path)
                     .await?
                     .is_some_and(|meta| matches!(meta.file_type, FileType::Directory(_)));
+            let python = matches!(
+                &repository,
+                DynRepository::Python(PythonRepository::Hosted(_))
+            );
+            // Stale Packages clients may still submit a release directory.
+            if python
+                && path.trim_end_matches('/').split('/').count() == 2
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM project_versions
+                    WHERE repository_id=$1 AND lower(path)=lower(rtrim($2,'/'))
+                    AND extra->'extra'->>'filename' IS NOT NULL)",
+                )
+                .bind(repository.id())
+                .bind(path)
+                .fetch_one(&site.database)
+                .await?
+            {
+                rejected.push(path.clone());
+                continue;
+            }
             match storage.delete_file(repository.id(), &storage_path).await {
+                Ok(removed)
+                    if python
+                        && !is_directory
+                        && remove_python_distribution(&site.database, repository.id(), path)
+                            .await? =>
+                {
+                    if removed {
+                        deleted += 1;
+                        deleted_paths.insert(path.clone());
+                    } else {
+                        missing.push(path.clone());
+                    }
+                }
                 Ok(true) => {
                     deleted += 1;
                     deleted_paths.insert(path.clone());
