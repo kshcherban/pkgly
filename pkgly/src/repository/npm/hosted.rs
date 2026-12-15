@@ -217,14 +217,15 @@ impl NPMHostedRegistry {
         let fallback = load_tags(project.id, &self.site.database).await?;
         let mut version_path = project_path;
         version_path.push_mut(&data.version);
-        self.create_version_if_missing(publisher, &version_path, &project, data)
-            .await?;
-
         let mut tarball_path = version_path.clone();
         tarball_path.push_mut(file);
         info!(%file, attachment.size_bytes = attachment.len(), "Saving attachment");
+        let archive = crate::repository::hosted::HostedFile::from_bytes(&attachment);
         self.storage
             .save_file(self.id, FileContent::Content(attachment), &tarball_path)
+            .await?;
+
+        self.record_version(publisher, &version_path, &project, data, &archive)
             .await?;
 
         let mut tx = self.site.database.begin().await?;
@@ -432,7 +433,7 @@ impl Repository for NPMHostedRegistry {
                         npm_time::format_date_time(&version.created_at),
                     );
                     debug!(version_id = %version.id, version = %version.version, "Loaded npm version");
-                    if let Some(extra) = version.extra.0.extra {
+                    if let Some(extra) = version.extra.0.extra.map(public_manifest) {
                         let mut extra: PublishVersion = match serde_json::from_value(extra) {
                             Ok(ok) => ok,
                             Err(_err) => {
@@ -493,7 +494,7 @@ impl Repository for NPMHostedRegistry {
                         .into());
                 };
                 debug!(version_id = %version.id, version = %version.version, "Loaded npm version");
-                if let Some(mut extra) = version.extra.0.extra {
+                if let Some(mut extra) = version.extra.0.extra.map(public_manifest) {
                     if let Some(dist) = extra
                         .get_mut("dist")
                         .and_then(serde_json::Value::as_object_mut)
@@ -644,6 +645,15 @@ fn public_base(
     Url::parse(&format!("{scheme}://{host}")).map_err(|_| {
         NPMRegistryError::InvalidTarballBase("request scheme and host form an invalid URL")
     })
+}
+
+// Keep server measurements out of both npm manifest responses, including after republish.
+fn public_manifest(mut metadata: serde_json::Value) -> serde_json::Value {
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("size");
+        fields.remove("sha256");
+    }
+    metadata
 }
 
 fn tarball_url(mut base: Url, package: &str, version: &str) -> Result<String, NPMRegistryError> {

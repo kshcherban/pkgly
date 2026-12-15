@@ -22,6 +22,7 @@ pub use configs::*;
 pub use hosted::NugetHosted;
 pub use proxy::NugetProxy;
 pub use utils::REPOSITORY_TYPE_ID;
+pub(crate) use utils::flatcontainer_package_path;
 pub use r#virtual::NugetVirtualRepository;
 
 use crate::error::OtherInternalError;

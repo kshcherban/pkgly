@@ -120,6 +120,11 @@ async fn republishing_prerelease_preserves_version_metadata_and_applies_tags() {
     );
     let after = json_get(&site, &auth, "public", name).await;
     assert_eq!(after["versions"], before["versions"]);
+    let manifest = json_get(&site, &auth, "public", &format!("{name}/{version}")).await;
+    for key in ["size", "sha256"] {
+        assert!(after["versions"][version].get(key).is_none());
+        assert!(manifest.get(key).is_none());
+    }
     assert_eq!(
         after["dist-tags"],
         json!({"beta": version, "next": version})

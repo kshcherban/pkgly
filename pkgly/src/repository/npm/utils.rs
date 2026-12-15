@@ -35,23 +35,29 @@ pub trait NpmRegistryExt: Repository {
         Ok(project)
     }
 
-    #[instrument(skip(self, project, release), fields(repository_id = %self.id(), project_id = %project.id, package = %release.name, version = %release.version))]
-    async fn create_version_if_missing(
+    #[instrument(name = "create_version_if_missing", skip(self, project, release, archive), fields(repository_id = %self.id(), project_id = %project.id, package = %release.name, version = %release.version))]
+    async fn record_version(
         &self,
         publisher: i32,
         save_path: &StoragePath,
         project: &DBProject,
         release: &PublishVersion,
+        archive: &crate::repository::hosted::HostedFile,
     ) -> Result<(), NPMRegistryError> {
         let database = &self.site().database;
-        if DBProjectVersion::find_by_version_and_project(&release.version, project.id, database)
-            .await?
-            .is_none()
+        if let Some(version) =
+            DBProjectVersion::find_by_version_and_project(&release.version, project.id, database)
+                .await?
         {
-            release
-                .new_version(project.id, self.id(), save_path.to_string(), publisher)?
-                .insert(database)
-                .await?;
+            crate::repository::hosted::refresh_file(database, version.id, archive).await?;
+        } else {
+            let mut version =
+                release.new_version(project.id, self.id(), save_path.to_string(), publisher)?;
+            if let Some(metadata) = &mut version.extra.extra {
+                metadata["size"] = archive.size.into();
+                metadata["sha256"] = archive.sha256.clone().into();
+            }
+            version.insert(database).await?;
         }
         Ok(())
     }

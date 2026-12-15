@@ -1,3 +1,4 @@
+use crate::repository::hosted::HostedFile;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -19,7 +20,7 @@ use nr_core::{
 };
 use nr_storage::{DynStorage, FileContent, Storage};
 use parking_lot::RwLock;
-use tracing::{debug, info, instrument, warn};
+use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
 use super::{
@@ -121,12 +122,14 @@ impl PythonHosted {
 
         let bytes = request.body.body_as_bytes().await?;
         let info = PythonPackagePathInfo::try_from(&request.path)?;
+        let archive = HostedFile::from_bytes(&bytes);
         info!(path = %request.path, ?info, "Saving Python package");
         self.storage()
             .save_file(self.id(), FileContent::Bytes(bytes), &request.path)
             .await?;
 
-        self.upsert_metadata(Some(publisher), &info).await?;
+        self.upsert_metadata(Some(publisher), &info, archive)
+            .await?;
         if let Err(err) = webhooks::enqueue_package_path_event(
             &self.site(),
             self.id(),
@@ -157,6 +160,7 @@ impl PythonHosted {
 
         let mut package: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut expected_hash = None;
         let mut filename: Option<String> = None;
         let mut file_bytes: Option<Vec<u8>> = None;
 
@@ -176,6 +180,14 @@ impl PythonHosted {
                 }
                 Some("version") => {
                     version = Some(
+                        field
+                            .text()
+                            .await
+                            .map_err(|err| PythonRepositoryError::InvalidPath(err.to_string()))?,
+                    );
+                }
+                Some("sha256_digest") => {
+                    expected_hash = Some(
                         field
                             .text()
                             .await
@@ -211,6 +223,13 @@ impl PythonHosted {
             PythonRepositoryError::InvalidPath("missing package content".to_string())
         })?;
 
+        let archive = HostedFile::from_bytes(&file_bytes);
+        if expected_hash.is_some_and(|hash| !archive.sha256.eq_ignore_ascii_case(hash.trim())) {
+            return Ok(RepoResponse::basic_text_response(
+                StatusCode::BAD_REQUEST,
+                "sha256_digest does not match content",
+            ));
+        }
         let storage_path = StoragePath::from(format!("{}/{}/{}", package, version, filename));
         let info = PythonPackagePathInfo::try_from(&storage_path)?;
 
@@ -218,7 +237,8 @@ impl PythonHosted {
             .save_file(self.id(), FileContent::Content(file_bytes), &storage_path)
             .await?;
 
-        self.upsert_metadata(Some(publisher), &info).await?;
+        self.upsert_metadata(Some(publisher), &info, archive)
+            .await?;
         if let Err(err) = webhooks::enqueue_package_path_event(
             &self.site(),
             self.id(),
@@ -238,50 +258,73 @@ impl PythonHosted {
         Ok(RepoResponse::Other(ResponseBuilder::created().empty()))
     }
 
-    #[instrument(skip(self, info))]
+    async fn upload_project(
+        &self,
+        info: &PythonPackagePathInfo,
+    ) -> Result<DBProject, PythonRepositoryError> {
+        let project_key = info.project_key();
+        if let Some(project) =
+            DBProject::find_by_project_key(&project_key, self.id(), self.site().as_ref()).await?
+        {
+            return Ok(project);
+        }
+        let new_project = nr_core::database::entities::project::NewProject {
+            scope: None,
+            project_key,
+            name: info.package.clone(),
+            description: None,
+            repository: self.id(),
+            storage_path: info.project_storage_path(),
+        };
+        Ok(new_project.insert(self.site().as_ref()).await?)
+    }
+
+    #[instrument(skip(self, info, archive))]
     pub(crate) async fn upsert_metadata(
         &self,
         publisher: Option<i32>,
         info: &PythonPackagePathInfo,
+        archive: HostedFile,
     ) -> Result<(), PythonRepositoryError> {
-        let project_key = info.project_key();
-        let project = if let Some(project) =
-            DBProject::find_by_project_key(&project_key, self.id(), self.site().as_ref()).await?
-        {
-            project
-        } else {
-            let new_project = nr_core::database::entities::project::NewProject {
-                scope: None,
-                project_key: project_key.clone(),
-                name: info.package.clone(),
-                description: None,
-                repository: self.id(),
-                storage_path: info.project_storage_path(),
-            };
-            new_project.insert(self.site().as_ref()).await?
-        };
-
-        if DBProjectVersion::find_by_version_and_project(
+        let project = self.upload_project(info).await?;
+        let mut metadata = to_value(PythonPackageMetadata {
+            filename: info.file_name.clone(),
+            normalized_name: Some(normalize_package_name(&info.package)),
+            ..Default::default()
+        })?;
+        archive.fill_missing(&mut metadata);
+        if let Some(mut version) = DBProjectVersion::find_by_version_and_project(
             &info.version,
             project.id,
             &self.site().database,
         )
         .await?
-        .is_some()
         {
-            debug!(
-                project_id = %project.id,
-                version = %info.version,
-                "Python version already exists"
-            );
+            // A release can contain both a wheel and a source archive.
+            if version
+                .extra
+                .extra
+                .as_ref()
+                .and_then(|m| m["filename"].as_str())
+                == Some(&info.file_name)
+            {
+                return crate::repository::hosted::refresh_file(
+                    &self.site().database,
+                    version.id,
+                    &archive,
+                )
+                .await
+                .map_err(Into::into);
+            }
+            version.path = format!("{}/{}", version.path, info.file_name);
+            version.extra.extra = Some(metadata);
+            nr_core::database::entities::package_file::DBPackageFile::upsert_from_project_version(
+                &self.site().database,
+                &version,
+            )
+            .await?;
             return Ok(());
         }
-
-        let metadata = PythonPackageMetadata {
-            filename: info.file_name.clone(),
-            normalized_name: Some(normalize_package_name(&info.package)),
-            ..Default::default()
-        };
 
         let new_version = nr_core::database::entities::project::versions::NewVersion {
             project_id: project.id,
@@ -292,7 +335,7 @@ impl PythonHosted {
             publisher,
             version_page: None,
             extra: VersionData {
-                extra: Some(to_value(metadata)?),
+                extra: Some(metadata),
                 ..Default::default()
             },
         };
@@ -631,15 +674,16 @@ impl PythonHosted {
                     }
                     let relative_path = format!("{project_dir}/{}/{file_name}", version.version);
                     let mut href = format!("{}{}", ctx.prefix_to_root, relative_path);
-                    if let Some(hash) = file_meta.file_hash.sha2_256.as_deref().or(metadata_hash) {
+                    let stored_hash = file_meta
+                        .file_hash
+                        .sha2_256
+                        .as_deref()
+                        .and_then(base64_to_hex);
+                    let fallback = metadata_hash
+                        .filter(|_| metadata.as_ref().is_some_and(|m| m.filename == file_name));
+                    if let Some(hash) = stored_hash.as_deref().or(fallback) {
                         href.push_str("#sha256=");
-                        // Convert base64-encoded hash to hex format for PEP 503 compliance
-                        if let Some(hex_hash) = base64_to_hex(hash) {
-                            href.push_str(&hex_hash);
-                        } else {
-                            // Fallback to original hash if conversion fails
-                            href.push_str(hash);
-                        }
+                        href.push_str(hash);
                     }
 
                     let mut line = String::from("    <a href=\"");
@@ -684,7 +728,7 @@ impl PythonHosted {
     }
 }
 
-fn should_ignore(name: &str) -> bool {
+pub(crate) fn should_ignore(name: &str) -> bool {
     name.starts_with('.') || name.ends_with(".nr-meta")
 }
 

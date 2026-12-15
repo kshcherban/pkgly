@@ -85,6 +85,20 @@ X-Pkgly-Warning: Repositories awaiting indexing: docker-proxy
   - `/api/repository/<id>/packages`
 - SRE dashboards should alert when warnings cross your tolerated threshold (e.g., more than 5 repositories returning warnings for >15 minutes).
 
+### Backfill hosted archive sizes and digests
+
+Hosted Python, npm and NuGet uploads record the archive byte count and lowercase SHA-256 in version metadata. The Packages tab shows the stored byte count and a `sha256:` digest. Python checks the optional Twine `sha256_digest` before saving and returns HTTP 400 on a mismatch. Each additional Python distribution for the same release gets its own catalog row. npm measures the decoded tarball and NuGet measures the complete `.nupkg`.
+
+For existing releases, run the following command once per hosted repository. Use the server configuration, database access and storage credentials. Local storage must be mounted at the same path. Replace the example UUID with the repository ID.
+
+```bash
+pkgly search backfill --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-0000-0000-000000000001
+```
+
+The command streams missing archive data from local storage or S3, so budget for one full read of each incomplete archive. It lists Python release directories to discover additional distributions. The first distribution keeps the release's existing catalog path. The other files use individual paths. The command fills missing version fields and catalog values in one transaction per archive, treating zero as the catalog's unknown size. It preserves existing nonzero catalog sizes, digests and explicit version sizes. It also creates missing catalog rows.
+
+The command reports failed versions and exits with a nonzero status if any failed. Resolve missing files or storage access errors and rerun the same command. Completed archives retain their values. Refresh **Packages** to verify **Size** and **Blob Digest**. No separate reindex is needed. Ordinary reindexing reads version metadata and does not scan storage.
+
 ### Reindex tooling
 Current CLI coverage:
 

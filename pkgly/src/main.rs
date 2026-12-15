@@ -108,6 +108,13 @@ enum SubCommands {
 
 #[derive(Subcommand, Clone, Debug)]
 enum SearchCommands {
+    /// Fill missing size and SHA-256 from hosted Python, npm or NuGet archives
+    Backfill {
+        #[clap(short, long)]
+        repository: Uuid,
+        #[clap(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Reindex repository metadata used by the search service
     Reindex {
         #[clap(value_enum)]
@@ -248,32 +255,34 @@ fn save_config(config_path: PathBuf, add_defaults: bool) -> anyhow::Result<()> {
 }
 
 fn run_search_command(command: SearchCommands) -> anyhow::Result<()> {
-    match command {
-        SearchCommands::Reindex {
-            target,
-            repository,
-            config,
-        } => run_search_reindex(target, repository, config),
-    }
-}
-
-fn run_search_reindex(
-    target: SearchReindexKind,
-    repository: Uuid,
-    config: Option<PathBuf>,
-) -> anyhow::Result<()> {
-    let tokio = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name_fn(thread_name)
         .enable_all()
         .build()?;
-
-    let count = tokio.block_on(async move {
-        let site = load_site_for_cli(config).await?;
-        reindex::reindex_repository(site, repository, target.into()).await
-    })?;
-
-    println!("Reindex completed for repository {repository}: processed {count} artifact(s).");
-    Ok(())
+    runtime.block_on(async move {
+        // Catalog maintenance does not need the server's exclusively locked session database.
+        let sessions = tempfile::tempdir()?;
+        let config = match &command {
+            SearchCommands::Backfill { config, .. } | SearchCommands::Reindex { config, .. } => {
+                config.clone()
+            }
+        };
+        let site = load_site_for_cli(config, sessions.path().join("sessions.redb")).await?;
+        match command {
+            SearchCommands::Backfill { repository, .. } => {
+                search::backfill::run(&site, repository).await
+            }
+            SearchCommands::Reindex {
+                target, repository, ..
+            } => {
+                let count = reindex::reindex_repository(site, repository, target.into()).await?;
+                println!(
+                    "Reindex completed for repository {repository}: processed {count} artifact(s)."
+                );
+                Ok(())
+            }
+        }
+    })
 }
 
 fn thread_name() -> String {
@@ -282,14 +291,17 @@ fn thread_name() -> String {
     format!("pkgly-{}", id)
 }
 
-async fn load_site_for_cli(config_path: Option<PathBuf>) -> anyhow::Result<Pkgly> {
+async fn load_site_for_cli(
+    config_path: Option<PathBuf>,
+    session_path: PathBuf,
+) -> anyhow::Result<Pkgly> {
     let PkglyConfig {
         web_server: _,
         database,
         log: _,
         opentelemetry: _,
         mode,
-        sessions,
+        mut sessions,
         staging: staging_config,
         site,
         security,
@@ -297,6 +309,7 @@ async fn load_site_for_cli(config_path: Option<PathBuf>) -> anyhow::Result<Pkgly
         suggested_local_storage_path,
     } = load_config(config_path)?;
 
+    sessions.database_location = session_path;
     let site = Pkgly::new(
         mode,
         site,

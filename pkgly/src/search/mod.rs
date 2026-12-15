@@ -1,3 +1,4 @@
+pub(crate) mod backfill;
 pub mod query;
 pub mod reindex;
 
