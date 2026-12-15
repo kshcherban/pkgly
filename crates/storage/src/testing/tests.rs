@@ -71,7 +71,7 @@ pub async fn write_multiple_then_list<ST: Storage>(
     assert_eq!(files.len(), 4, "The number of files is incorrect");
     assert_eq!(
         meta.file_type.file_count,
-        files.len() as u64,
+        Some(files.len() as u64),
         "The file count is incorrect"
     );
 

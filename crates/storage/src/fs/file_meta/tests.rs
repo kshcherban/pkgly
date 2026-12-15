@@ -97,3 +97,22 @@ pub fn post_card_compatible_meta_file() {
 
     assert_eq!(meta, from_bytes);
 }
+
+#[test]
+fn browse_local_directory_reports_known_counts() {
+    use crate::{DirectoryFileType, FileType, StorageFileMeta};
+    use nr_core::repository::browse::BrowseFile;
+
+    for count in [0, 1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..count {
+            std::fs::write(dir.path().join(index.to_string()), b"file").unwrap();
+        }
+        let meta = StorageFileMeta::<DirectoryFileType>::read_from_directory(dir.path()).unwrap();
+        let entry = BrowseFile::from(meta.map_type(FileType::Directory));
+        assert_eq!(
+            serde_json::to_value(entry).unwrap()["value"]["number_of_files"],
+            count
+        );
+    }
+}

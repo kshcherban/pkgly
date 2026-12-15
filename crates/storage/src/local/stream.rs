@@ -35,7 +35,7 @@ impl LocalDirectoryListStream {
 impl DirectoryListStream for LocalDirectoryListStream {
     fn number_of_files(&self) -> u64 {
         match &self.meta.file_type() {
-            FileType::Directory(dir) => dir.file_count,
+            FileType::Directory(dir) => dir.file_count.unwrap_or_default(),
             _ => 1,
         }
     }

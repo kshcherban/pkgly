@@ -2471,7 +2471,7 @@ impl S3StorageInner {
         path: &str,
         modified: Option<ChronoDateTime<FixedOffset>>,
     ) -> Result<Option<StorageFileMeta<FileType>>, S3StorageError> {
-        let file_file = FileType::Directory(DirectoryFileType { file_count: 0 });
+        let file_file = FileType::Directory(DirectoryFileType { file_count: None });
 
         let name = path.split_once('/').map(|(_, rest)| rest).unwrap_or(path);
         let modified = modified.unwrap_or_else(|| Local::now().fixed_offset());
@@ -3264,7 +3264,7 @@ impl Storage for S3Storage {
                 let dir_meta = StorageFileMeta::<FileType> {
                     name: location.to_string(),
                     file_type: FileType::Directory(DirectoryFileType {
-                        file_count: count as u64,
+                        file_count: Some(count as u64),
                     }),
                     modified,
                     created: modified,
@@ -3633,7 +3633,9 @@ impl Storage for S3Storage {
         if meta.is_file() && !location.is_directory() {
             let dir_meta = StorageFileMeta::<DirectoryFileType> {
                 name: location.to_string(),
-                file_type: DirectoryFileType { file_count: 1 },
+                file_type: DirectoryFileType {
+                    file_count: Some(1),
+                },
                 modified: meta.modified,
                 created: meta.created,
             };
@@ -3705,7 +3707,7 @@ impl Storage for S3Storage {
 
             let meta = StorageFileMeta::<FileType> {
                 name: cleaned.to_string(),
-                file_type: FileType::Directory(DirectoryFileType { file_count: 0 }),
+                file_type: FileType::Directory(DirectoryFileType { file_count: None }),
                 modified: observed_at,
                 created: observed_at,
             };
@@ -3718,7 +3720,7 @@ impl Storage for S3Storage {
         let dir_meta = StorageFileMeta::<DirectoryFileType> {
             name: location.to_string(),
             file_type: DirectoryFileType {
-                file_count: entries.len() as u64,
+                file_count: Some(entries.len() as u64),
             },
             modified: meta.modified,
             created: meta.created,
@@ -4055,7 +4057,7 @@ impl S3Storage {
         let meta = StorageFileMeta::<DirectoryFileType> {
             name: location.to_string(),
             file_type: DirectoryFileType {
-                file_count: file_count.max(files.len() as u64),
+                file_count: Some(file_count.max(files.len() as u64)),
             },
             modified: observed_at,
             created: observed_at,

@@ -21,7 +21,8 @@ pub enum BrowseFile {
     },
     Directory {
         name: String,
-        number_of_files: usize,
+        /// Visible children, or null when the listing did not measure this directory.
+        number_of_files: Option<u64>,
     },
 }
 #[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]

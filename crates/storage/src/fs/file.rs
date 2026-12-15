@@ -121,7 +121,7 @@ impl StorageFileMeta<DirectoryFileType> {
         Ok(StorageFileMeta {
             name: get_file_name(path)?,
             file_type: DirectoryFileType {
-                file_count: dir_meta.number_of_files,
+                file_count: Some(dir_meta.number_of_files),
             },
             modified: location_meta.modified,
             created: location_meta.created,
@@ -231,7 +231,8 @@ impl FileTypeCheck for FileFileType {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DirectoryFileType {
-    pub file_count: u64,
+    /// None for prefixes returned without a listing of their contents.
+    pub file_count: Option<u64>,
 }
 impl FileTypeCheck for DirectoryFileType {
     fn is_file(&self) -> bool {
@@ -279,7 +280,7 @@ impl From<StorageFileMeta<FileType>> for BrowseFile {
             },
             FileType::Directory(DirectoryFileType { file_count }) => BrowseFile::Directory {
                 name,
-                number_of_files: file_count as usize,
+                number_of_files: file_count,
             },
         }
     }
