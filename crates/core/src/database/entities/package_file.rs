@@ -440,6 +440,21 @@ fn sort_expression(sort_by: PackageFileSortBy) -> &'static str {
 }
 
 fn build_upsert_input(project: &DBProject, version: &DBProjectVersion) -> PackageFileUpsertInput {
+    if let Some(archive) = &version.extra.npm_archive {
+        return PackageFileUpsertInput {
+            repository_id: version.repository_id,
+            project_id: Some(project.id),
+            project_version_id: Some(version.id),
+            package: project.key.clone(),
+            name: version.version.clone(),
+            path: version.path.clone(),
+            size_bytes: archive.size as i64,
+            referenced_size_bytes: None,
+            content_digest: normalize_digest(Some(&archive.sha256)),
+            upstream_digest: None,
+            modified_at: version.updated_at,
+        };
+    }
     if let Some(proxy_meta) = version.extra.0.proxy_artifact() {
         let path = proxy_meta.cache_path;
         let name = proxy_meta
@@ -478,6 +493,8 @@ fn build_upsert_input(project: &DBProject, version: &DBProjectVersion) -> Packag
     } else if let Some(metadata) = parse_extra::<PythonPackageMetadata>(version) {
         if metadata.filename.contains('/') {
             path = metadata.filename.clone();
+        } else if metadata.normalized_name.is_some() {
+            path = format!("{}/{}", path.trim_end_matches('/'), metadata.filename);
         }
         name = metadata.filename;
         content_digest = normalize_digest(metadata.sha256.as_deref());

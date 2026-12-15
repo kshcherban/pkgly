@@ -49,14 +49,25 @@ pub trait NpmRegistryExt: Repository {
             DBProjectVersion::find_by_version_and_project(&release.version, project.id, database)
                 .await?
         {
-            crate::repository::hosted::refresh_file(database, version.id, archive).await?;
+            let version = sqlx::query_as::<_, DBProjectVersion>(
+                "UPDATE project_versions SET extra=jsonb_set(extra,'{npm_archive}',$2),
+                 updated_at=NOW() WHERE id=$1 RETURNING *",
+            )
+            .bind(version.id)
+            .bind(serde_json::json!({"size":archive.size,"sha256":archive.sha256}))
+            .fetch_one(database)
+            .await?;
+            nr_core::database::entities::package_file::DBPackageFile::upsert_from_project_version(
+                database, &version,
+            )
+            .await?;
         } else {
             let mut version =
                 release.new_version(project.id, self.id(), save_path.to_string(), publisher)?;
-            if let Some(metadata) = &mut version.extra.extra {
-                metadata["size"] = archive.size.into();
-                metadata["sha256"] = archive.sha256.clone().into();
-            }
+            version.extra.npm_archive = Some(nr_core::repository::project::NpmArchive {
+                size: archive.size,
+                sha256: archive.sha256.clone(),
+            });
             version.insert(database).await?;
         }
         Ok(())

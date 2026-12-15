@@ -50,7 +50,7 @@ use nr_core::database::{
         WhereableTool,
     },
 };
-use nr_storage::{FileType, StorageFile};
+use nr_storage::FileType;
 use serde_json::{from_value, to_value};
 
 #[derive(Debug)]
@@ -316,7 +316,7 @@ impl PythonHosted {
                 .await
                 .map_err(Into::into);
             }
-            version.path = format!("{}/{}", version.path, info.file_name);
+            version.path = info.version_storage_path();
             version.extra.extra = Some(metadata);
             nr_core::database::entities::package_file::DBPackageFile::upsert_from_project_version(
                 &self.site().database,
@@ -618,6 +618,71 @@ impl PythonHosted {
         Ok(ResponseBuilder::ok().html(body))
     }
 
+    async fn append_distribution_links(
+        &self,
+        ctx: &PythonSimpleRequestContext,
+        directory: &str,
+        metadata: Option<&PythonPackageMetadata>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), PythonRepositoryError> {
+        let version_path = format!("{directory}/");
+        let storage_path = StoragePath::from(version_path.as_str());
+        let requires_python = metadata.and_then(|meta| meta.requires_python.as_deref());
+        let metadata_hash = metadata.and_then(|meta| meta.sha256.as_deref());
+
+        // Object stores need not have a directory marker to GET.
+        let Some(entries) = self
+            .storage()
+            .stream_directory(self.id(), &storage_path)
+            .await?
+        else {
+            return Ok(());
+        };
+        let files = nr_storage::collect_directory_stream(entries).await?;
+        let mut file_entries = files
+            .iter()
+            .filter_map(|entry| match entry.file_type() {
+                FileType::File(file_meta) => Some((entry.name().to_string(), file_meta)),
+                FileType::Directory(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        file_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (file_name, file_meta) in file_entries {
+            if should_ignore(&file_name) {
+                continue;
+            }
+            let relative_path = format!("{version_path}{file_name}");
+            let mut href = format!("{}{}", ctx.prefix_to_root, relative_path);
+            let stored_hash = file_meta
+                .file_hash
+                .sha2_256
+                .as_deref()
+                .and_then(base64_to_hex);
+            let fallback =
+                metadata_hash.filter(|_| metadata.is_some_and(|m| m.filename == file_name));
+            if let Some(hash) = stored_hash.as_deref().or(fallback) {
+                href.push_str("#sha256=");
+                href.push_str(hash);
+            }
+
+            let mut line = String::from("    <a href=\"");
+            line.push_str(&html_escape(&href));
+            line.push('"');
+            if let Some(rp) = requires_python {
+                line.push_str(" data-requires-python=\"");
+                line.push_str(&html_escape(rp));
+                line.push_str("\"");
+            }
+            line.push('>');
+            line.push_str(&html_escape(&file_name));
+            line.push_str("</a><br/>\n");
+            lines.push(line);
+        }
+        Ok(())
+    }
+
     async fn render_package_simple_index(
         &self,
         ctx: &PythonSimpleRequestContext,
@@ -638,67 +703,35 @@ impl PythonHosted {
             DBProjectVersion::get_all_versions(project.id, self.site().as_ref()).await?;
         versions.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
-        let project_dir = project.path.trim_end_matches('/');
-
+        // Distributions for one release can use different project spellings.
+        let mut directories =
+            std::collections::HashMap::<Uuid, std::collections::BTreeSet<String>>::new();
+        let files: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT project_version_id,path FROM package_files WHERE project_id=$1
+             AND project_version_id IS NOT NULL AND deleted_at IS NULL",
+        )
+        .bind(project.id)
+        .fetch_all(&self.site().database)
+        .await?;
+        for (id, path) in files {
+            if let Some((dir, _)) = path.rsplit_once('/')
+                && dir.contains('/')
+            {
+                directories.entry(id).or_default().insert(dir.to_owned());
+            }
+        }
         let mut lines = Vec::new();
-
         for version in versions {
-            let version_path = format!("{project_dir}/{}/", version.version);
-            let storage_path = StoragePath::from(version_path.as_str());
+            let mut paths = directories.remove(&version.id).unwrap_or_default();
+            paths.insert(version.path.trim_end_matches('/').to_owned());
             let metadata = version
                 .extra
                 .extra
                 .as_ref()
                 .and_then(|value| from_value::<PythonPackageMetadata>(value.clone()).ok());
-            let requires_python = metadata
-                .as_ref()
-                .and_then(|meta| meta.requires_python.as_deref());
-            let metadata_hash = metadata.as_ref().and_then(|meta| meta.sha256.as_deref());
-
-            if let Some(StorageFile::Directory { files, .. }) =
-                self.storage().open_file(self.id(), &storage_path).await?
-            {
-                let mut file_entries = files
-                    .iter()
-                    .filter_map(|entry| match entry.file_type() {
-                        FileType::File(file_meta) => Some((entry.name().to_string(), file_meta)),
-                        FileType::Directory(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-
-                file_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-                for (file_name, file_meta) in file_entries {
-                    if should_ignore(&file_name) {
-                        continue;
-                    }
-                    let relative_path = format!("{project_dir}/{}/{file_name}", version.version);
-                    let mut href = format!("{}{}", ctx.prefix_to_root, relative_path);
-                    let stored_hash = file_meta
-                        .file_hash
-                        .sha2_256
-                        .as_deref()
-                        .and_then(base64_to_hex);
-                    let fallback = metadata_hash
-                        .filter(|_| metadata.as_ref().is_some_and(|m| m.filename == file_name));
-                    if let Some(hash) = stored_hash.as_deref().or(fallback) {
-                        href.push_str("#sha256=");
-                        href.push_str(hash);
-                    }
-
-                    let mut line = String::from("    <a href=\"");
-                    line.push_str(&html_escape(&href));
-                    line.push('"');
-                    if let Some(rp) = requires_python {
-                        line.push_str(" data-requires-python=\"");
-                        line.push_str(&html_escape(rp));
-                        line.push_str("\"");
-                    }
-                    line.push('>');
-                    line.push_str(&html_escape(&file_name));
-                    line.push_str("</a><br/>\n");
-                    lines.push(line);
-                }
+            for path in paths {
+                self.append_distribution_links(ctx, &path, metadata.as_ref(), &mut lines)
+                    .await?;
             }
         }
 

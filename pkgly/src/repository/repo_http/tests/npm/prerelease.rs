@@ -303,3 +303,43 @@ async fn latest_is_protected_but_a_beta_only_package_can_remove_its_final_tag() 
 
 mod retrieval;
 mod review;
+
+#[tokio::test]
+async fn publisher_measurements_survive_both_npm_reads_and_republish() {
+    use sha2::{Digest, Sha256};
+    let _guard = DB_LOCK.lock().await;
+    let db = fresh_db().await;
+    let root = tempfile::tempdir().unwrap();
+    let site = npm_site(&db, root.path()).await;
+    let auth = writer(&db).await;
+    for bytes in [BYTES, b"replacement"] {
+        let mut body = publication("public", "demo", "1.0.0", "latest", bytes);
+        body["versions"]["1.0.0"]["size"] = json!(123);
+        body["versions"]["1.0.0"]["sha256"] = json!("publisher");
+        assert_eq!(
+            request(&site, &auth, "public", "demo", Method::PUT, body)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let pack = json_get(&site, &auth, "public", "demo").await;
+        let single = json_get(&site, &auth, "public", "demo/1.0.0").await;
+        for manifest in [&pack["versions"]["1.0.0"], &single] {
+            assert_eq!(manifest["size"], 123);
+            assert_eq!(manifest["sha256"], "publisher");
+        }
+        let row: (i64, String) = sqlx::query_as(
+            "SELECT size_bytes,content_digest FROM package_files WHERE package='demo'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                bytes.len() as i64,
+                format!("sha256:{:x}", Sha256::digest(bytes))
+            )
+        );
+    }
+}

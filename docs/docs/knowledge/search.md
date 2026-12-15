@@ -95,13 +95,17 @@ For existing releases, run the following command once per hosted repository. Use
 pkgly search backfill --config /etc/pkgly/pkgly.toml --repository fc9f0000-0000-0000-0000-000000000001
 ```
 
-The command streams missing archive data from local storage or S3, so budget for one full read of each incomplete archive. It lists Python release directories to discover additional distributions. The first distribution keeps the release's existing catalog path. The other files use individual paths. The command fills missing version fields and catalog values in one transaction per archive, treating zero as the catalog's unknown size. It preserves existing nonzero catalog sizes, digests and explicit version sizes. It also creates missing catalog rows.
+After upgrading from the initial archive measurement build, rerun this command for **every hosted Python and npm repository**, including previously backfilled repositories. Pause writes and package deletion during the scan. No SQL migration or additional NuGet scan is needed for this upgrade.
+
+- Python lists the repository root once to find legacy package spellings and looks up each release under its actual storage paths. It repairs folder rows and catalogs each distribution by its full file path. Deleting one distribution from Packages leaves siblings available in Packages and the Simple index. The last deletion removes the release.
+- npm stores server measurements in `project_versions.extra.npm_archive`, separate from the manifest in `extra.extra`. Budget for one full tarball read per unmigrated version. Only when both old manifest values exactly match the measured size and SHA-256 does the scan remove the pair from the manifest. A publisher-supplied identical pair is indistinguishable on those legacy rows. Previously overwritten publisher values cannot be recovered from the archive measurements. New uploads preserve all publisher fields.
+- For local storage and S3, the scan streams incomplete archives and fills missing catalog values. Completed entries are skipped on reruns.
 
 The command reports failed versions and exits with a nonzero status if any failed. Resolve missing files or storage access errors and rerun the same command. Completed archives retain their values. Refresh **Packages** to verify **Size** and **Blob Digest**. No separate reindex is needed. Hosted reindexing reads version metadata and does not scan storage.
 
 ### npm proxy catalog
 
-The npm registry API lists available versions from the cached package document (packument). Packages, global search and retention only use catalog entries for downloaded tarballs. Fetching a packument alone creates no file entries. A tarball download records its compressed byte count and SHA-256. The catalog stores the matching version's `dist.integrity` or fallback `dist.shasum` separately as the upstream digest. The Packages view prefers the measured SHA-256. SRI digests are displayed in `algorithm:hex` form.
+The npm registry API lists available versions from the cached package document (packument). Packages, global search and retention only use catalog entries for downloaded tarballs. Fetching a packument alone creates no file entries. A tarball download records its compressed byte count and SHA-256. The catalog prefers the matched declaration’s version over a version parsed from a custom tarball filename. It stores that version’s `dist.integrity` or fallback `dist.shasum` separately as the upstream digest. The Packages view prefers the measured SHA-256. SRI digests are displayed in `algorithm:hex` form.
 
 To reconcile a proxy populated by earlier releases, run this command once per npm proxy with the server configuration and storage access. Replace the example ID with the proxy repository UUID.
 

@@ -12,7 +12,7 @@ fn parses_python_path() {
         "example_pkg-1.0.0-py3-none-any.whl".to_string()
     );
     assert_eq!(info.project_key(), "example-pkg");
-    assert_eq!(info.version_storage_path(), "example-pkg/1.0.0");
+    assert_eq!(info.version_storage_path(), "example_pkg/1.0.0");
 }
 
 #[test]

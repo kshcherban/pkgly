@@ -433,7 +433,7 @@ impl Repository for NPMHostedRegistry {
                         npm_time::format_date_time(&version.created_at),
                     );
                     debug!(version_id = %version.id, version = %version.version, "Loaded npm version");
-                    if let Some(extra) = version.extra.0.extra.map(public_manifest) {
+                    if let Some(extra) = version.extra.0.extra {
                         let mut extra: PublishVersion = match serde_json::from_value(extra) {
                             Ok(ok) => ok,
                             Err(_err) => {
@@ -494,7 +494,7 @@ impl Repository for NPMHostedRegistry {
                         .into());
                 };
                 debug!(version_id = %version.id, version = %version.version, "Loaded npm version");
-                if let Some(mut extra) = version.extra.0.extra.map(public_manifest) {
+                if let Some(mut extra) = version.extra.0.extra {
                     if let Some(dist) = extra
                         .get_mut("dist")
                         .and_then(serde_json::Value::as_object_mut)
@@ -645,15 +645,6 @@ fn public_base(
     Url::parse(&format!("{scheme}://{host}")).map_err(|_| {
         NPMRegistryError::InvalidTarballBase("request scheme and host form an invalid URL")
     })
-}
-
-// Keep server measurements out of both npm manifest responses, including after republish.
-fn public_manifest(mut metadata: serde_json::Value) -> serde_json::Value {
-    if let Some(fields) = metadata.as_object_mut() {
-        fields.remove("size");
-        fields.remove("sha256");
-    }
-    metadata
 }
 
 fn tarball_url(mut base: Url, package: &str, version: &str) -> Result<String, NPMRegistryError> {
