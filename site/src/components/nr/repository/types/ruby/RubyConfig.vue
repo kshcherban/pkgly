@@ -19,7 +19,7 @@
         v-model="revalidationTtlSeconds"
         type="text"
         inputmode="numeric"
-        pattern="\\d*"
+        pattern="[0-9]*"
         placeholder="300"
       >Revalidation TTL (seconds)</TextInput>
 

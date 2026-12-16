@@ -30,7 +30,7 @@
           v-model="cacheTtlString"
           type="text"
           inputmode="numeric"
-          pattern="\\d*"
+          pattern="[0-9]*"
           placeholder="60"
         >Cache TTL (seconds)</TextInput>
         <DropDown

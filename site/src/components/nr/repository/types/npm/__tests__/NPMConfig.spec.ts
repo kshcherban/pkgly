@@ -75,12 +75,12 @@ const controlStubs = {
     `,
   }),
   TextInput: defineComponent({
-    props: ["modelValue", "id", "type", "placeholder"],
+    props: ["modelValue", "id", "type", "placeholder", "pattern"],
     emits: ["update:modelValue"],
     template: `
       <label class="text-input">
         <slot />
-        <input :id="id" :type="type" :placeholder="placeholder" :value="modelValue" @input="$emit('update:modelValue', $event.target && ($event.target).value)" />
+        <input :id="id" :pattern="pattern" :type="type" :placeholder="placeholder" :value="modelValue" @input="$emit('update:modelValue', $event.target && ($event.target).value)" />
       </label>
     `,
   }),
@@ -126,6 +126,23 @@ describe("NPMConfig virtual repositories", () => {
     httpMock.post.mockReset();
     httpMock.put.mockReset();
     httpMock.get.mockResolvedValue({ data: { type: "Hosted" } });
+  });
+
+  it("accepts numeric cache TTLs and rejects letters for virtual repositories", async () => {
+    const wrapper = mount(NPMConfig, {
+      props: { settingName: "npm" },
+      global: { stubs: controlStubs },
+    });
+
+    await flushPromises();
+    await wrapper.get("select").setValue("Virtual");
+    await flushPromises();
+
+    const ttl = wrapper.get<HTMLInputElement>("#virtual-cache-ttl");
+    await ttl.setValue("300");
+    expect(ttl.element.checkValidity()).toBe(true);
+    await ttl.setValue("abc");
+    expect(ttl.element.checkValidity()).toBe(false);
   });
 
   it("adds virtual members and binds publish target", async () => {
