@@ -182,6 +182,8 @@ enum PackageStrategy {
     NugetHosted,
     NugetProxy,
     NugetVirtual,
+    TerraformHosted,
+    TerraformProxy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +231,14 @@ fn package_strategy(repository: &DynRepository) -> PackageStrategy {
             crate::repository::nuget::NugetRepository::Hosted(_) => PackageStrategy::NugetHosted,
             crate::repository::nuget::NugetRepository::Proxy(_) => PackageStrategy::NugetProxy,
             crate::repository::nuget::NugetRepository::Virtual(_) => PackageStrategy::NugetVirtual,
+        },
+        DynRepository::Terraform(tf_repo) => match tf_repo {
+            crate::repository::terraform::TerraformRepository::Hosted(_) => {
+                PackageStrategy::TerraformHosted
+            }
+            crate::repository::terraform::TerraformRepository::Proxy(_) => {
+                PackageStrategy::TerraformProxy
+            }
         },
     }
 }
@@ -726,9 +736,11 @@ fn is_valid_cache_path(path: &str, strategy: PackageStrategy) -> bool {
             }
             is_valid_repository_path(path)
         }
-        PackageStrategy::GoHosted | PackageStrategy::GoProxy | PackageStrategy::DebHosted => {
-            is_valid_repository_path(path)
-        }
+        PackageStrategy::GoHosted
+        | PackageStrategy::GoProxy
+        | PackageStrategy::DebHosted
+        | PackageStrategy::TerraformHosted
+        | PackageStrategy::TerraformProxy => is_valid_repository_path(path),
     }
 }
 
@@ -1426,6 +1438,42 @@ pub async fn delete_cached_package_paths(
                         "Helm repository missing hosted instance during deletion"
                     );
                     missing.push(path.clone());
+                }
+                continue;
+            }
+            if matches!(
+                strategy,
+                PackageStrategy::TerraformHosted | PackageStrategy::TerraformProxy
+            ) {
+                let result = if matches!(strategy, PackageStrategy::TerraformHosted) {
+                    crate::repository::terraform::catalog::delete_hosted_release(
+                        &site.database,
+                        &storage,
+                        repository.id(),
+                        path,
+                    )
+                    .await
+                } else {
+                    crate::repository::terraform::catalog::evict_proxy_platform(
+                        &site.database,
+                        &storage,
+                        repository.id(),
+                        path,
+                    )
+                    .await
+                };
+                match result {
+                    Ok(deletion) => {
+                        deleted += deletion.removed_count;
+                        if deletion.removed_count > 0 {
+                            deleted_paths.extend(deletion.removed_paths);
+                        }
+                        missing.extend(deletion.missing);
+                    }
+                    Err(err) => {
+                        warn!(?err, path, "Failed to delete Terraform package files");
+                        missing.push(path.clone());
+                    }
                 }
                 continue;
             }

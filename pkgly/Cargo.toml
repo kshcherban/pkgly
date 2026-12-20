@@ -96,6 +96,8 @@ pin-project = "1"
 clap.workspace = true
 semver = { version = "1", features = ["std", "serde"] }
 
+# OpenPGP signature verification (Terraform provider releases)
+pgp = "0.16"
 # Staging
 tempfile = "3"
 # Maven Stuff

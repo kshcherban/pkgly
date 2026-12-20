@@ -4,7 +4,9 @@
 ############################
 # Frontend build stage
 ############################
-FROM node:25-trixie AS frontend-builder
+FROM node:25-trixie AS node-base
+
+FROM node-base AS frontend-builder
 WORKDIR /app/site
 
 COPY site/package*.json ./
@@ -18,7 +20,11 @@ RUN --mount=type=cache,target=/root/.npm npm run build
 FROM rust:1.98.0 AS rust-base
 WORKDIR /app
 
-RUN apt-get update \
+RUN sed -i \
+    -e 's|^URIs: http://deb.debian.org/debian-security$|URIs: https://security.debian.org/debian-security|' \
+    -e 's|^URIs: http://deb.debian.org/|URIs: https://deb.debian.org/|' \
+    /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -79,7 +85,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 ############################
 FROM debian:trixie-slim AS runtime
 
-RUN apt-get update \
+# Bootstrap HTTPS before Debian's ca-certificates package is installed.
+COPY --from=node-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+RUN sed -i \
+    -e 's|^URIs: http://deb.debian.org/debian-security$|URIs: https://security.debian.org/debian-security|' \
+    -e 's|^URIs: http://deb.debian.org/|URIs: https://deb.debian.org/|' \
+    /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";\n' > /etc/apt/apt.conf.d/99ca-certificates \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 

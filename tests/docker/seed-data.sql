@@ -506,3 +506,19 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO user_auth_token_scopes (user_auth_token_id, scope)
 VALUES (2, 'ReadRepository') ON CONFLICT DO NOTHING;
 SELECT setval('user_auth_tokens_id_seq', 2, true);
+
+-- Terraform origin, public upstream mirror, and private S3-backed hosted mirror.
+INSERT INTO repositories (id,storage_id,name,repository_type,visibility,active) VALUES
+    ('74444444-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000001','terraform-hosted-test','terraform','Private',true),
+    ('74444444-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000001','terraform-proxy-test','terraform','Public',true),
+    ('74444444-0000-0000-0000-000000000003','00000000-0000-0000-0000-000000000002','terraform-s3-test','terraform','Public',true)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO repository_configs (repository_id,key,value) VALUES
+    ('74444444-0000-0000-0000-000000000001','terraform','{"type":"Hosted","config":{"hostname":"providers.test"}}'),
+    ('74444444-0000-0000-0000-000000000001','auth','{"enabled":false}'),
+    ('74444444-0000-0000-0000-000000000002','terraform','{"type":"Proxy","config":{"routes":[{"hostname":"registry.terraform.io","url":"https://registry.terraform.io"}],"metadata_cache_ttl":3600}}'),
+    ('74444444-0000-0000-0000-000000000002','auth','{"enabled":false}'),
+    ('74444444-0000-0000-0000-000000000003','terraform','{"type":"Hosted","config":{"hostname":"providers.test"}}'),
+    ('74444444-0000-0000-0000-000000000003','auth','{"enabled":true}')
+ON CONFLICT (repository_id,key) DO NOTHING;

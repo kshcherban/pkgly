@@ -103,5 +103,8 @@ export function createBrowseFileRoute(
     // Legacy colon-separated keys are not module request paths.
     return route.includes(":") ? null : createRepositoryRoute(repository, route);
   }
+  if (format === "terraform" && kind === "proxy" && path.startsWith("terraform-proxy-cache/")) {
+    return null;
+  }
   return createRepositoryRoute(repository, path);
 }

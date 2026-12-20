@@ -11,6 +11,7 @@ use crate::{
         DynRepository, Repository, cargo::CargoRegistry, deb::DebRepository,
         docker::DockerRegistry, go::GoRepository, helm::HelmRepository, maven::MavenRepository,
         npm::NPMRegistry, php::PhpRepository, python::PythonRepository, ruby::RubyRepository,
+        terraform::TerraformRepository,
     },
 };
 
@@ -33,6 +34,8 @@ pub enum ReindexKind {
     DebHosted,
     DebProxy,
     RubyHosted,
+    TerraformHosted,
+    TerraformProxy,
 }
 
 impl ReindexKind {
@@ -90,6 +93,12 @@ impl ReindexKind {
             ) | (
                 ReindexKind::RubyHosted,
                 DynRepository::Ruby(RubyRepository::Hosted(_))
+            ) | (
+                ReindexKind::TerraformHosted,
+                DynRepository::Terraform(TerraformRepository::Hosted(_))
+            ) | (
+                ReindexKind::TerraformProxy,
+                DynRepository::Terraform(TerraformRepository::Proxy(_))
             )
         )
     }
@@ -113,6 +122,8 @@ impl ReindexKind {
             ReindexKind::DebHosted => "deb-hosted",
             ReindexKind::DebProxy => "deb-proxy",
             ReindexKind::RubyHosted => "ruby-hosted",
+            ReindexKind::TerraformHosted => "terraform-hosted",
+            ReindexKind::TerraformProxy => "terraform-proxy",
         }
     }
 }
@@ -164,6 +175,15 @@ async fn reindex_package_file_catalog(
     for version in rows.iter() {
         if let DynRepository::NPM(NPMRegistry::Proxy(proxy)) = repository {
             processed += usize::from(proxy.reindex_tarball(version).await?);
+            continue;
+        }
+        if let DynRepository::Terraform(_) = repository {
+            processed += crate::repository::terraform::catalog::reindex_terraform_version(
+                &site.database,
+                &repository.get_storage(),
+                version,
+            )
+            .await?;
             continue;
         }
         match DBPackageFile::upsert_from_project_version(&site.database, version).await {

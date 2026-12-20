@@ -188,6 +188,20 @@ impl LocalStorage {
         store_precomputed_hash(path, hashes);
     }
 
+    /// Open repository content without generating hashes when the caller already has metadata.
+    pub async fn open_content(
+        &self,
+        repository: Uuid,
+        location: &StoragePath,
+    ) -> Result<Option<tokio::fs::File>, LocalStorageError> {
+        let path = self.0.checked_path(&repository, location)?;
+        match tokio::fs::File::open(path).await {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub async fn open_append_handle(
         &self,
         repository: Uuid,

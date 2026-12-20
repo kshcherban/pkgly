@@ -1,0 +1,12 @@
+# ABOUTME: Runs Pkgly's native TLS listener for Terraform CLI tests.
+# ABOUTME: Shares only the test network and generated configuration with the runner.
+services:
+  pkgly:
+    command: ["start", "--config", "/terraform/pkgly.toml"]
+    environment:
+      PKGLY_CONFIG: /terraform/pkgly.toml
+    volumes:
+      - terraform-tls:/terraform:ro
+    networks:
+      integration:
+        aliases: [providers.test]

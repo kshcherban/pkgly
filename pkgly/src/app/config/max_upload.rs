@@ -17,11 +17,25 @@ pub enum MaxUpload {
     Limit(ConfigSize),
     Unlimited,
 }
+impl MaxUpload {
+    /// Returns the configured request limit in bytes, or None for unlimited requests.
+    pub(crate) fn byte_limit(self) -> Option<usize> {
+        let Self::Limit(value) = self else {
+            return None;
+        };
+        // tuxs-config-types 0.1.0 assigns MiB the multiplier 1024 * 2.
+        let multiplier = match value.unit {
+            SizeUnit::Mebibytes => 1024 * 1024,
+            unit => unit as usize,
+        };
+        Some(value.size.saturating_mul(multiplier))
+    }
+}
 impl From<MaxUpload> for axum::extract::DefaultBodyLimit {
     fn from(value: MaxUpload) -> Self {
-        match value {
-            MaxUpload::Limit(size) => axum::extract::DefaultBodyLimit::max(size.get_as_bytes()),
-            MaxUpload::Unlimited => axum::extract::DefaultBodyLimit::disable(),
+        match value.byte_limit() {
+            Some(bytes) => Self::max(bytes),
+            None => Self::disable(),
         }
     }
 }

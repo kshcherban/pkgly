@@ -1,16 +1,23 @@
 # ABOUTME: Builds Debian Trixie tooling for all package repository integration suites.
-# ABOUTME: Shares its base and runtime dependency layer with the Pkgly runtime image.
+# ABOUTME: Uses the same Debian base as the Pkgly runtime image.
+FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet-sdk
 FROM debian:trixie-slim
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+# Bootstrap HTTPS before Debian's ca-certificates package is installed.
+COPY --from=dotnet-sdk /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 # Prevent interactive prompts during installation
 ENV DEBIAN_FRONTEND=noninteractive
 
+ARG DEBIAN_ARCHIVE=https://deb.debian.org/debian
+
 # Install base tools
-RUN apt-get update && apt-get install -y \
+RUN sed -i \
+    -e "s|^URIs: http://deb.debian.org/debian$|URIs: ${DEBIAN_ARCHIVE}|" \
+    -e 's|^URIs: http://deb.debian.org/debian-security$|URIs: https://security.debian.org/debian-security|' \
+    /etc/apt/sources.list.d/debian.sources \
+    && printf 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";\n' > /etc/apt/apt.conf.d/99ca-certificates \
+    && apt-get update && apt-get install -y \
     build-essential \
     curl \
     wget \
@@ -20,12 +27,13 @@ RUN apt-get update && apt-get install -y \
     unzip \
     ca-certificates \
     gnupg \
+    openssl \
     lsb-release \
     pkg-config \
     libssl-dev \
     dpkg-dev \
     xz-utils \
-    default-jdk \
+    default-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 
 # Set architecture-aware JAVA_HOME and provide stable default-java symlink
@@ -93,9 +101,10 @@ RUN apt-get update && apt-get install -y \
     && curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
 
 # Install Go
-RUN wget https://go.dev/dl/go1.21.6.linux-amd64.tar.gz \
-    && tar -C /usr/local -xzf go1.21.6.linux-amd64.tar.gz \
-    && rm go1.21.6.linux-amd64.tar.gz
+RUN archive="go1.21.6.linux-$(dpkg --print-architecture).tar.gz" \
+    && wget "https://go.dev/dl/${archive}" \
+    && tar -C /usr/local -xzf "$archive" \
+    && rm "$archive"
 
 ENV PATH="/usr/local/go/bin:${PATH}"
 ENV GOPATH="/root/go"
@@ -105,11 +114,11 @@ ENV PATH="${GOPATH}/bin:${PATH}"
 RUN curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
 # Install .NET SDK for NuGet integration tests
-RUN wget https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb -O packages-microsoft-prod.deb \
-    && dpkg -i packages-microsoft-prod.deb \
-    && rm packages-microsoft-prod.deb \
-    && apt-get update \
-    && apt-get install -y dotnet-sdk-8.0 \
+# The .NET 8 Debian package feed only publishes amd64 packages.
+COPY --from=dotnet-sdk /usr/share/dotnet /usr/share/dotnet
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgssapi-krb5-2 libicu76 tzdata \
+    && ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Rust toolchain for Cargo integration tests
@@ -129,6 +138,18 @@ COPY --from=maven-fixture /pom.xml /opt/maven-fixture/pom.xml
 RUN mvn -B -ntp -f /opt/maven-fixture/pom.xml clean deploy \
     -Dmaven.install.skip=true -Dmaven.deploy.skip=true \
     org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve
+
+# Pin the Terraform CLI used for native HTTPS mirror and registry tests.
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+        amd64) sha=0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90 ;; \
+        arm64) sha=0ca5d6977c7c46bfa4bbe030030b911e897cf0cb72bff5525fb76c10f1c3409a ;; \
+        *) exit 1 ;; \
+    esac \
+    && curl -fsSL "https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_$arch.zip" -o /tmp/terraform.zip \
+    && echo "$sha  /tmp/terraform.zip" | sha256sum -c - \
+    && unzip /tmp/terraform.zip terraform -d /usr/local/bin \
+    && rm /tmp/terraform.zip
 
 # Default command (can be overridden)
 CMD ["/bin/bash"]

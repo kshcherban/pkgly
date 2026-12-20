@@ -178,9 +178,10 @@ fn argument_schema(arg: &Arg) -> Value {
         json!({"type":"boolean"})
     } else if value_type == TypeId::of::<usize>() {
         json!({"type":"integer", "minimum":0})
-    } else if arg
-        .get_num_args()
-        .is_some_and(|range| range.max_values() > 1)
+    } else if matches!(arg.get_action(), ArgAction::Append)
+        || arg
+            .get_num_args()
+            .is_some_and(|range| range.max_values() > 1)
     {
         json!({"type":"array", "items":{"type":"string"}})
     } else {

@@ -788,6 +788,43 @@ async fn handle_upload(command: PackageUploadCommands, client: &Client) -> Resul
                 .post_repository_multipart(&storage, &repo, "", form)
                 .await?;
         }
+        PackageUploadCommands::Terraform {
+            repository,
+            namespace,
+            provider_type,
+            version,
+            protocols,
+            archives,
+            shasums,
+            signature,
+            public_key,
+        } => {
+            let (storage, repo) = repository_names(client, &repository).await?;
+            let mut form = reqwest::multipart::Form::new()
+                .text("namespace", namespace)
+                .text("type", provider_type)
+                .text("version", version)
+                .text("protocols", protocols)
+                .part("shasums", reqwest::multipart::Part::file(&shasums).await?)
+                .part(
+                    "signature",
+                    reqwest::multipart::Part::file(&signature).await?,
+                )
+                .part(
+                    "public_key",
+                    reqwest::multipart::Part::file(&public_key).await?,
+                );
+            for archive in archives {
+                let name = file_name(&archive)?;
+                let part = reqwest::multipart::Part::file(&archive)
+                    .await?
+                    .file_name(name);
+                form = form.part("archives", part);
+            }
+            client
+                .post_repository_multipart(&storage, &repo, "upload", form)
+                .await?;
+        }
     }
     Ok(())
 }

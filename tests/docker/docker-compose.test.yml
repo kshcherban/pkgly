@@ -142,6 +142,8 @@ services:
       - ../fixtures:/fixtures:ro
       - test-storage:/pkgly-storage:ro
       - test-results:/results
+      - ./config/pkgly.test.toml:/config/pkgly.test.toml:ro
+      - terraform-tls:/terraform
     command: /bin/bash -c "sleep infinity"
     networks:
       - integration
@@ -149,6 +151,7 @@ services:
 volumes:
   test-storage:
   test-results:
+  terraform-tls:
   docker-graph:
   rustfs-data:
 

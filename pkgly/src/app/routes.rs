@@ -35,6 +35,10 @@ pub fn build_app_router(site: Pkgly, max_upload: MaxUpload, open_api_routes: boo
 
     let mut app = Router::new()
         .route("/health", axum::routing::get(health))
+        .route(
+            "/.well-known/terraform.json",
+            axum::routing::get(crate::repository::terraform::registry::host_service_discovery),
+        )
         // Docker Registry V2 API compatibility route
         // Handle both /v2 and /v2/ explicitly to work around Axum nesting trailing slash behavior
         .route(
@@ -80,6 +84,7 @@ pub fn build_app_router(site: Pkgly, max_upload: MaxUpload, open_api_routes: boo
             POWERED_BY_VALUE,
         ))
         .layer(AppTracingLayer(site))
+        .layer(axum::Extension(max_upload))
         .layer(body_limit)
 }
 

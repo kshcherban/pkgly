@@ -16,6 +16,7 @@ cleanup_interval = 3600
 database_location = "/storage/sessions.redb"
 
 [site]
+terraform_default_repository = "test-storage/terraform-hosted-test"
 app_url = "http://pkgly:8888"
 
 [web_server]

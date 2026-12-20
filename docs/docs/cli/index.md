@@ -197,6 +197,8 @@ Go Athens-style upload:
 pkglyctl package upload go test-storage/go-internal example.com/acme/app v1.0.0 ./module.zip ./module.info ./go.mod
 ```
 
+For [signed Terraform provider releases](/repositoryTypes/terraform/hosted#publishing-a-signed-release), run `pkglyctl package upload terraform` with one `--archive` per platform. Include the original checksum file, detached signature and armored public key.
+
 PHP, Debian, Helm, RubyGems, and NuGet uploads are also available:
 
 ```bash

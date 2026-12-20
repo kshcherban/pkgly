@@ -396,6 +396,13 @@ async fn resolve_repository_kind(
             crate::repository::deb::DebRepositoryConfigType::get_type_static(),
         )
         .await
+    } else if repo_type.eq_ignore_ascii_case("terraform") {
+        load_proxy_kind::<crate::repository::terraform::TerraformRepositoryConfig>(
+            repository,
+            site,
+            crate::repository::terraform::TerraformRepositoryConfigType::get_type_static(),
+        )
+        .await
     } else {
         Ok(None)
     }
@@ -488,6 +495,15 @@ impl ProxyKindClassifier for crate::repository::php::PhpRepositoryConfig {
 }
 
 impl ProxyKindClassifier for crate::repository::deb::DebRepositoryConfig {
+    fn proxy_kind_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Hosted(_) => Some("hosted"),
+            Self::Proxy(_) => Some("proxy"),
+        }
+    }
+}
+
+impl ProxyKindClassifier for crate::repository::terraform::TerraformRepositoryConfig {
     fn proxy_kind_label(&self) -> Option<&'static str> {
         match self {
             Self::Hosted(_) => Some("hosted"),

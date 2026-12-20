@@ -79,8 +79,8 @@ pub struct PackageFileUpsertInput {
 }
 
 impl DBPackageFile {
-    pub async fn upsert_file_row(
-        database: &PgPool,
+    pub async fn upsert_file_row<'e>(
+        database: impl sqlx::Executor<'e, Database = Postgres>,
         input: PackageFileUpsertInput,
     ) -> Result<Self, sqlx::Error> {
         sqlx::query_as(

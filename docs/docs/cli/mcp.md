@@ -1,6 +1,6 @@
 # MCP Server
 
-`pkglyctl mcp serve` exposes all 38 CLI actions as individual Model Context Protocol tools over stdio. Your MCP client starts the process, discovers its tools, and invokes them using typed JSON arguments.
+`pkglyctl mcp serve` exposes all 39 CLI actions as individual Model Context Protocol tools over stdio. Your MCP client starts the process, discovers its tools, and invokes them using typed JSON arguments.
 
 ## Install and connect
 
@@ -59,7 +59,7 @@ Tool names follow CLI command paths, with underscores replacing spaces and hyphe
 | Storage | `storage_list`, `storage_get`, `storage_create`, `storage_delete` |
 | Repositories | `repo_list`, `repo_get`, `repo_id`, `repo_create`, `repo_delete`, `repo_config_list`, `repo_config_get`, `repo_config_set`, `repo_url` |
 | Packages | `package_list`, `package_describe`, `package_search`, `package_browse`, `package_download`, `package_delete` |
-| Uploads | `package_upload_maven`, `package_upload_python`, `package_upload_go`, `package_upload_php`, `package_upload_deb`, `package_upload_helm`, `package_upload_ruby`, `package_upload_nuget` |
+| Uploads | `package_upload_maven`, `package_upload_python`, `package_upload_go`, `package_upload_terraform`, `package_upload_php`, `package_upload_deb`, `package_upload_helm`, `package_upload_ruby`, `package_upload_nuget` |
 | Native commands | `native_npm`, `native_cargo`, `native_docker` |
 
 Repository references accept UUIDs or `storage/repository`, following the CLI. Native command tools require `storage/repository`; they return package-manager commands as text. `package_browse` returns a repository route URL.

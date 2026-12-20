@@ -100,3 +100,21 @@ fn output_wraps_arrays_and_text_without_losing_json_values() {
     );
     assert!(decode_output(&[0xff]).is_err());
 }
+
+#[test]
+fn terraform_upload_accepts_multiple_archives() {
+    let cli = parse(
+        "package_upload_terraform",
+        json!({
+            "repository":"local/terraform","namespace":"acme","provider_type":"example",
+            "version":"1.0.0","protocols":"5.0","archives":["a.zip","b.zip"],
+            "shasums":"SHA256SUMS","signature":"SHA256SUMS.sig","public_key":"key.asc"
+        }),
+    )
+    .expect("parse provider release");
+    assert!(
+        matches!(cli.command, Commands::Package(PackageCommands::Upload(
+        PackageUploadCommands::Terraform {archives,..}
+    )) if archives == [std::path::PathBuf::from("a.zip"),std::path::PathBuf::from("b.zip")])
+    );
+}

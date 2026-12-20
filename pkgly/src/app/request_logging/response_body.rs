@@ -263,7 +263,10 @@ pub(crate) fn emit_audit_log(
         target_user_id: snapshot.target_user_id,
         token_id: snapshot.token_id,
         path: snapshot.audit_path,
-        query: snapshot.audit_query,
+        query: snapshot
+            .audit_query
+            .as_deref()
+            .map(crate::utils::upstream::sanitize_query_string),
     };
     emit_http_audit_log(
         span,

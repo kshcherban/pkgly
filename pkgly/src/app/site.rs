@@ -46,6 +46,7 @@ use crate::{
         repo_tracing::RepositoryMetricsMeter,
         retention::config::PackageRetentionConfigType,
         ruby::{RubyRepositoryConfigType, RubyRepositoryType},
+        terraform::{TerraformRepositoryConfigType, TerraformRepositoryType},
     },
     utils::ip_addr::HasForwardedHeader,
 };
@@ -354,6 +355,10 @@ impl Pkgly {
             version: current_semver!(),
             commit_id: build_info.commit_id,
             app_url: app_url.unwrap_or_default(),
+            terraform_default_repository: site
+                .terraform_default_repository
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             is_installed,
             name: site.name,
             description: site.description,
@@ -920,6 +925,7 @@ pub static REPOSITORY_CONFIG_TYPES: &[&dyn RepositoryConfigType] = &[
     &PhpRepositoryConfigType,
     &DebRepositoryConfigType,
     &RubyRepositoryConfigType,
+    &TerraformRepositoryConfigType,
     &RepositoryAuthConfigType,
     &PackageRetentionConfigType,
 ];
@@ -936,4 +942,5 @@ pub static REPOSITORY_TYPES: &[&dyn RepositoryType] = &[
     &PhpRepositoryType,
     &DebRepositoryType,
     &RubyRepositoryType,
+    &TerraformRepositoryType,
 ];
