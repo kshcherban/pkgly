@@ -41,6 +41,13 @@ export CHECKPOINT_DISABLE=1 TF_IN_AUTOMATION=1
 curl --retry 12 --retry-connrefused --retry-delay 1 -fs "$PKGLY_URL/health" >/dev/null ||
     curl -fsS "$PKGLY_URL/health" >/dev/null
 
+# Login over native TLS requires the client's socket address to reach authentication.
+login_status=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' \
+    --data '{"email_or_username":"local-diagnostic-user-invalid","password":""}' \
+    "$PKGLY_URL/api/user/login")
+assert_http_status "401" "$login_status" "Native TLS forwards client connection info to login"
+
 # Verify invalid proxy configuration (HTTP upstream) is rejected
 bad_status=$(curl -s -o /dev/null -w "%{http_code}" \
     -X POST \

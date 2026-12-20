@@ -58,7 +58,7 @@ To remove the user trust setting, run `security remove-trusted-cert docker/local
 
 Run `./tests/run_integration_tests.sh terraform` with the integration images built. The suite generates a one-day certificate inside Docker and starts Pkgly with native TLS at `https://providers.test` on the test network. The runner trusts that certificate for this suite only. No host Keychain changes are needed.
 
-The suite repeats the mirror installation with upstream DNS blocked, checks the lock file and restores the shared HTTP endpoint for subsequent suites.
+The suite checks that login requests reach authentication over native HTTPS. It repeats the mirror installation with upstream DNS blocked, checks the lock file and restores the shared HTTP endpoint for subsequent suites.
 
 ## Tracing and logging
 
