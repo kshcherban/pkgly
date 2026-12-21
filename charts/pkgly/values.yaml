@@ -151,7 +151,7 @@ opentelemetry:
   logs: false
   config:
     serviceName: "pkgly"
-    serviceVersion: "0.3.3"
+    serviceVersion: "0.4.0"
     serviceEnvironment: "production"
     serviceNamespace: "pkgly"
 
