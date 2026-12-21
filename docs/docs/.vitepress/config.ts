@@ -328,5 +328,23 @@ function repositoryTypesBar() {
         },
       ],
     },
+    {
+      text: "Terraform",
+      link: "/repositoryTypes/terraform/",
+      items: [
+        {
+          text: "Hosted Repositories",
+          link: "/repositoryTypes/terraform/hosted",
+        },
+        {
+          text: "Proxy Setup",
+          link: "/repositoryTypes/terraform/proxy",
+        },
+        {
+          text: "Troubleshooting",
+          link: "/repositoryTypes/terraform/troubleshooting",
+        },
+      ],
+    },
   ];
 }

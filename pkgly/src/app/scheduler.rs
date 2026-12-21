@@ -60,6 +60,18 @@ pub fn start_background_scheduler(site: Pkgly) -> JoinHandle<()> {
                     warn!(error = %err, "Storage usage scheduler tick failed");
                 }
             }
+
+            match crate::repository::terraform::tickets::delete_expired_tickets(&site.database)
+                .await
+            {
+                Ok(removed) if removed > 0 => {
+                    info!(removed, "Cleaned up expired Terraform download tickets");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, "Failed to clean up expired Terraform download tickets");
+                }
+            }
         }
     })
 }

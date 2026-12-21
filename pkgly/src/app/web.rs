@@ -3,7 +3,10 @@
 use std::{fs::File, io::BufReader, net::SocketAddr, num::NonZeroUsize, path::Path, sync::Arc};
 
 use anyhow::Context;
-use axum::{Router, extract::Request};
+use axum::{
+    Router,
+    extract::{ConnectInfo, Request},
+};
 use futures_util::pin_mut;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -134,9 +137,11 @@ async fn start_app_with_tls(
                 return;
             };
             let stream = TokioIo::new(stream);
-            let hyper_service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                tower_service.clone().call(request)
-            });
+            let hyper_service =
+                hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                    request.extensions_mut().insert(ConnectInfo(addr));
+                    tower_service.clone().call(request)
+                });
 
             let ret = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                 .serve_connection_with_upgrades(stream, hyper_service)

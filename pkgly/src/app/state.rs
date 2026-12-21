@@ -11,6 +11,8 @@ use super::config::{self, Mode, OAuth2Settings, PasswordRules, SsoSettings};
 #[derive(Debug, Serialize, Clone, ToSchema)]
 pub struct Instance {
     pub app_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terraform_default_repository: Option<String>,
     pub name: String,
     pub description: String,
     pub is_https: bool,

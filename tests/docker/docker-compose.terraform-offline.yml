@@ -1,0 +1,7 @@
+# ABOUTME: Makes Terraform upstream hosts unreachable from the integration backend.
+# ABOUTME: Keeps PostgreSQL, repository storage, and the test runner connected.
+services:
+  pkgly:
+    extra_hosts:
+      - "registry.terraform.io:127.0.0.1"
+      - "releases.hashicorp.com:127.0.0.1"

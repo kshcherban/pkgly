@@ -37,10 +37,15 @@ pub fn make_span<B>(request: &Request<B>, request_id: RequestId, state: &Pkgly) 
     let user_agent = request.headers().get_string_ignore_empty(&USER_AGENT);
     let client_ip = ip_addr::extract_ip_as_string(request, state);
 
+    let redacted_query = request
+        .uri()
+        .query()
+        .map(crate::utils::upstream::sanitize_query_string);
+
     let span: tracing::Span = info_span!(target: "pkgly::requests","HTTP request",
         http.route = Empty,
         url.path = request.uri().path(),
-        url.query = request.uri().query(),
+        url.query = redacted_query.as_deref(),
         url.schema = request.uri().scheme_str().unwrap_or("http"),
         http.request.method = %request.method(),
         http.request.body.size = Empty,

@@ -9,5 +9,7 @@ charts/pkgly/charts
 mise.toml
 .DS_Store
 .playwright-mcp/
+docker/localhost.crt
+docker/localhost.key
 .plans/
 __pycache__

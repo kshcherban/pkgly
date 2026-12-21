@@ -1,0 +1,10 @@
+services:
+  pkgly:
+    volumes:
+      - ./docker/localhost.crt:/data/localhost.crt:ro
+      - ./docker/localhost.key:/data/localhost.key:ro
+    environment:
+      - PKGLY_WEB_SERVER_TLS_CERTIFICATE_CHAIN=/data/localhost.crt
+      - PKGLY_WEB_SERVER_TLS_PRIVATE_KEY=/data/localhost.key
+      - PKGLY_SITE_APP_URL=https://localhost:8000/
+      - PKGLY_SITE_IS_HTTPS=true

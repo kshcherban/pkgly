@@ -27,6 +27,17 @@ pub struct NewVersion {
 }
 impl NewVersion {
     pub async fn insert(self, db: &PgPool) -> Result<DBProjectVersion, sqlx::Error> {
+        let db_version = self.insert_version_row(db).await?;
+        let _ = DBPackageFile::upsert_from_project_version(db, &db_version).await?;
+
+        Ok(db_version)
+    }
+
+    /// Inserts just the version when a format supplies its own per-file catalog rows.
+    pub async fn insert_version_row<'e>(
+        self,
+        db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    ) -> Result<DBProjectVersion, sqlx::Error> {
         let Self {
             project_id,
             repository_id,
@@ -50,8 +61,6 @@ impl NewVersion {
             .query_as()
             .fetch_one(db)
             .await?;
-
-        let _ = DBPackageFile::upsert_from_project_version(db, &db_version).await?;
 
         Ok(db_version)
     }

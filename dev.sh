@@ -7,6 +7,7 @@ Usage: ./dev.sh [options]
 Options:
   -b              Skip frontend build
   --release, -r   Build backend in release mode
+  --ssl           Serve HTTPS using docker/localhost.crt and docker/localhost.key
   --stop          Stop and remove containers
   --status        Show container status
   -h, --help      Show this help
@@ -16,6 +17,7 @@ EOF
 # Parse command line arguments
 SKIP_FRONTEND=false
 RELEASE=false
+SSL=false
 STOP=false
 STATUS=false
 while [[ $# -gt 0 ]]; do
@@ -26,6 +28,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --release|-r)
       RELEASE=true
+      shift
+      ;;
+    --ssl)
+      SSL=true
       shift
       ;;
     --stop)
@@ -50,14 +56,28 @@ done
 
 set -ex
 
+COMPOSE_FILES=(-f docker-compose.yml -f docker-compose.dev.yml)
+if [[ "$SSL" = true ]]; then
+  COMPOSE_FILES+=(-f docker-compose.dev.ssl.yml)
+fi
+
 if [[ "$STOP" = true ]]; then
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml down
+  docker compose "${COMPOSE_FILES[@]}" down
   exit 0
 fi
 
 if [[ "$STATUS" = true ]]; then
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml ps
+  docker compose "${COMPOSE_FILES[@]}" ps
   exit 0
+fi
+
+if [[ "$SSL" = true ]]; then
+  for file in docker/localhost.crt docker/localhost.key; do
+    if [[ ! -f "$file" ]]; then
+      echo "SSL requested but $file is missing" >&2
+      exit 1
+    fi
+  done
 fi
 
 # Build frontend unless -b flag is provided
@@ -97,4 +117,4 @@ case "$(uname -s)" in
     ;;
 esac
 
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --force-recreate pkgly
+docker compose "${COMPOSE_FILES[@]}" up -d --force-recreate pkgly

@@ -37,6 +37,7 @@ pub mod php;
 pub mod proxy;
 pub mod python;
 pub mod ruby;
+pub mod terraform;
 pub mod r#virtual;
 pub use auth_config::*;
 pub mod proxy_indexing;
@@ -67,6 +68,7 @@ pub enum DynRepository {
     Python(python::PythonRepository),
     Php(php::PhpRepository),
     Ruby(ruby::RubyRepository),
+    Terraform(terraform::TerraformRepository),
 }
 
 #[cfg(test)]

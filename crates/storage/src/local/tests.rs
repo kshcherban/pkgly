@@ -511,3 +511,35 @@ async fn directory_stream_ignores_disappeared_temporary_metadata_files() -> anyh
     assert_eq!(entries, 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn open_content_preserves_path_checks_without_generating_a_sidecar() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let temp = tempdir()?;
+    let storage =
+        <LocalStorageFactory as StaticStorageFactory>::create_storage_from_config(StorageConfig {
+            storage_config: StorageConfigInner::test_config(),
+            type_config: StorageTypeConfig::Local(LocalConfig {
+                path: temp.path().to_path_buf(),
+            }),
+        })
+        .await?;
+    let repository = Uuid::new_v4();
+    let root = temp.path().join(repository.to_string());
+    std::fs::create_dir(&root)?;
+    let path = StoragePath::from("provider.zip");
+    assert!(storage.open_content(repository, &path).await?.is_none());
+    assert!(
+        storage
+            .open_content(repository, &StoragePath::from("../outside"))
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join("provider.zip"), b"provider")?;
+    let mut file = storage.open_content(repository, &path).await?.unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    assert_eq!(bytes, b"provider");
+    assert_eq!(std::fs::read_dir(root)?.count(), 1);
+    Ok(())
+}

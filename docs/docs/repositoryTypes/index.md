@@ -11,3 +11,4 @@
 - [Helm](./helm/index.md)
 - [Debian](./deb/index.md)
 - [NuGet](./nuget/index.md)
+- [Terraform](./terraform/index.md)

@@ -1,11 +1,17 @@
 #!/bin/bash
 # ABOUTME: Verifies the integration image runs its package tools on Debian Trixie.
-# ABOUTME: Exercises Python packaging, Java discovery and offline Maven builds.
+# ABOUTME: Checks APT sources, Java discovery, offline Maven builds, and Python packaging.
 set -euo pipefail
 
 source /etc/os-release
 if [ "$ID" != debian ] || [ "$VERSION_CODENAME" != trixie ]; then
     echo "Expected Debian Trixie, got $PRETTY_NAME" >&2
+    exit 1
+fi
+
+apt_sites=$(apt-get indextargets --no-release-info --format '$(SITE)')
+if [[ -z "$apt_sites" || "$apt_sites" == *http://* ]]; then
+    echo "Expected HTTPS APT sources, got: $apt_sites" >&2
     exit 1
 fi
 
@@ -28,6 +34,10 @@ for command in "${commands[@]}"; do
         exit 1
     fi
 done
+
+test "$(go env GOHOSTARCH)" = "$(dpkg --print-architecture)"
+dotnet --list-sdks >"$workspace/dotnet-sdks"
+grep -q '^8\.' "$workspace/dotnet-sdks"
 
 cp -r /fixtures/maven/simple-lib "$workspace/simple-lib"
 mvn -B -ntp -o -q -f "$workspace/simple-lib/pom.xml" clean deploy \

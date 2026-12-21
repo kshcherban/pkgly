@@ -8,6 +8,7 @@ use crate::app::{config::Mode, state::Instance};
 fn instance_serializes_commit_id_with_version() {
     let instance = Instance {
         app_url: "http://localhost:6742".to_string(),
+        terraform_default_repository: None,
         name: "Pkgly".to_string(),
         description: "Repository Server".to_string(),
         is_https: false,

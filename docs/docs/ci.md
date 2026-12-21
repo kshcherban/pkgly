@@ -33,6 +33,9 @@ back to building the PR checkout. That build imports the upstream GHCR
 `buildcache-amd64` and uses the same `CARGO_INCREMENTAL=0` setting as main.
 Main exports the per-architecture caches. PRs only read them.
 
+The Rust builder and Pkgly runtime install Debian packages over HTTPS. The
+runtime bootstraps trust from the Node base image's CA bundle.
+
 Each PR also saves its own BuildKit cache in GitHub Actions. The
 `pkgly-pr-amd64` scope includes intermediate stages so a rerun can reuse a
 dependency recipe that main hasn't built yet. A fallback runner build uses
@@ -79,7 +82,11 @@ the publisher workflow trigger publication. The weekly rebuild refreshes
 upstream packages under the same tag after smoke checks pass. Maintainers
 can also run the publisher manually on main.
 
-The runner installs Java 21 and uses Debian's Docker and .NET package feeds.
+The runner installs Debian packages over HTTPS and uses the headless Java 21 JDK.
+It copies .NET 8 from Microsoft's SDK image and downloads Go for the runner's
+architecture so the same Dockerfile can build on amd64 and arm64.
+If the Debian archive CDN is unreliable, pass `--build-arg DEBIAN_ARCHIVE=<https-mirror-url>`
+to the runner build to select another Debian archive mirror.
 Python packaging commands run through `/opt/python`, a virtual environment that
 can access Debian's setuptools and wheel packages without modifying the managed
 system Python environment.

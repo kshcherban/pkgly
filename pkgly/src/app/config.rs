@@ -90,6 +90,8 @@ impl Default for WebServer {
 pub struct SiteSetting {
     /// Canonical public URL used for links sent by the application.
     pub app_url: Option<String>,
+    /// Optional `<storage>/<repository>` pair advertised at `/.well-known/terraform.json`.
+    pub terraform_default_repository: Option<String>,
     pub name: String,
     pub description: String,
     pub is_https: bool,
@@ -101,6 +103,7 @@ impl Default for SiteSetting {
     fn default() -> Self {
         SiteSetting {
             app_url: None,
+            terraform_default_repository: None,
             name: "Pkgly".to_string(),
             description: "An Open Source artifact manager.".to_string(),
             is_https: false,

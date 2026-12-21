@@ -9,6 +9,7 @@ pub use crate::repository::maven::MavenRepository;
 pub use crate::repository::npm::NPMRegistry;
 pub use crate::repository::php::PhpRepository;
 pub use crate::repository::python::PythonRepository;
+pub use crate::repository::terraform::TerraformRepository;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

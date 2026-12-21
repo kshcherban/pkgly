@@ -54,5 +54,4 @@ format = "compact"
 ansi_color = true
 include_span_context = false
 
-[site]
-is_https = false
+# Keep [site] out of this file so ./dev.sh --ssl can provide PKGLY_SITE_* overrides.

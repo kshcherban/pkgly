@@ -107,7 +107,15 @@ async fn discovery_and_native_commands_work_without_server_credentials() {
     let mut client = Client::start(&config).await;
     let listing = client.request("tools/list", json!({})).await;
     let tools = listing["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 38);
+    assert_eq!(tools.len(), 39);
+    let terraform = tools
+        .iter()
+        .find(|t| t["name"] == "package_upload_terraform")
+        .expect("Terraform upload");
+    assert_eq!(
+        terraform["inputSchema"]["properties"]["archives"]["type"],
+        "array"
+    );
     let search = tools
         .iter()
         .find(|tool| tool["name"] == "package_search")

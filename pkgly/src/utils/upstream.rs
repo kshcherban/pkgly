@@ -296,24 +296,13 @@ pub fn sanitize_url_for_logging(url: &Url) -> String {
     let _ = sanitized.set_password(None);
     sanitized.set_fragment(None);
 
-    if sanitized.query().is_some() {
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        if let Some(query) = sanitized.query() {
-            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-                let key = k.to_string();
-                let lower = key.to_ascii_lowercase();
-                let value = if is_sensitive_query_key(&lower) {
-                    "<redacted>".to_string()
-                } else {
-                    v.to_string()
-                };
-                pairs.push((key, value));
-            }
-        }
-        sanitized.set_query(None);
-        if !pairs.is_empty() {
-            sanitized.query_pairs_mut().extend_pairs(pairs);
-        }
+    if let Some(query) = sanitized.query() {
+        let redacted = sanitize_query_string(query);
+        sanitized.set_query(if redacted.is_empty() {
+            None
+        } else {
+            Some(&redacted)
+        });
     }
 
     let mut out = sanitized.to_string();
@@ -325,10 +314,26 @@ pub fn sanitize_url_for_logging(url: &Url) -> String {
     out
 }
 
+/// Redacts sensitive query parameters (including download tickets and tokens) for logging.
+pub fn sanitize_query_string(query: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        let lower = k.to_ascii_lowercase();
+        let value = if is_sensitive_query_key(&lower) {
+            "<redacted>"
+        } else {
+            v.as_ref()
+        };
+        serializer.append_pair(k.as_ref(), value);
+    }
+    serializer.finish()
+}
+
 fn is_sensitive_query_key(key_lower: &str) -> bool {
     matches!(
         key_lower,
         "token"
+            | "ticket"
             | "access_token"
             | "id_token"
             | "auth"

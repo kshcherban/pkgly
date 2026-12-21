@@ -265,6 +265,23 @@ pub enum PackageUploadCommands {
     Ruby { repository: String, file: PathBuf },
     #[command(about = "Upload a NuGet package")]
     Nuget { repository: String, file: PathBuf },
+    #[command(about = "Upload a signed Terraform provider release")]
+    Terraform {
+        repository: String,
+        namespace: String,
+        provider_type: String,
+        version: String,
+        #[arg(long, required = true)]
+        protocols: String,
+        #[arg(long = "archive", required = true)]
+        archives: Vec<PathBuf>,
+        #[arg(long, required = true)]
+        shasums: PathBuf,
+        #[arg(long, required = true)]
+        signature: PathBuf,
+        #[arg(long, required = true)]
+        public_key: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -67,6 +67,7 @@ TEST_SUITES:
     cargo       Run Cargo registry integration tests
     helm        Run Helm integration tests
     nuget       Run NuGet integration tests
+    terraform   Run Terraform provider repository integration tests
     web_refresh Run web route refresh integration tests
     access_logs Run HTTP access log enrichment integration tests
     security    Run security hardening integration tests
@@ -129,12 +130,12 @@ while [[ $# -gt 0 ]]; do
             STOP=0
             shift
             ;;
-        maven|npm|docker|s3|docker_proxy|python|python_virtual|php|ruby|go|debian|cargo|helm|nuget|web_refresh|access_logs|security|storage_deletion|mcp)
+        maven|npm|docker|s3|docker_proxy|python|python_virtual|php|ruby|go|debian|cargo|helm|nuget|terraform|web_refresh|access_logs|security|storage_deletion|mcp)
             TEST_SUITES+=("$1")
             shift
             ;;
         all)
-            TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget web_refresh access_logs security storage_deletion mcp)
+            TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform web_refresh access_logs security storage_deletion mcp)
             shift
             ;;
         *)
@@ -147,7 +148,7 @@ done
 
 # Default to all tests if none specified
 if [ ${#TEST_SUITES[@]} -eq 0 ]; then
-    TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget web_refresh access_logs security storage_deletion mcp)
+    TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform web_refresh access_logs security storage_deletion mcp)
 fi
 
 # Enable verbose mode
@@ -278,8 +279,22 @@ for suite in "${TEST_SUITES[@]}"; do
         if bash "$TEST_SCRIPT" "${COMPOSE_CMD[@]}"; then
             suite_passed=1
         fi
-    elif "${COMPOSE_CMD[@]}" exec -T test-runner \
-       bash "/tests/test_${suite}.sh"; then
+    elif [ "$suite" = "terraform" ]; then
+        tls_compose=("${COMPOSE_CMD[@]}" -f "$DOCKER_DIR/docker-compose.terraform.yml")
+        terraform_test=("${COMPOSE_CMD[@]}" exec -T test-runner bash /tests/test_terraform.sh)
+        if "${terraform_test[@]}" --prepare &&
+           "${tls_compose[@]}" up -d --no-deps pkgly &&
+           "${terraform_test[@]}" &&
+           "${tls_compose[@]}" -f "$DOCKER_DIR/docker-compose.terraform-offline.yml" up -d --no-deps pkgly &&
+           "${terraform_test[@]}" --offline; then
+            suite_passed=1
+        fi
+        # Always restore HTTP for subsequent suites, including after a failed CLI install.
+        if ! "${COMPOSE_CMD[@]}" up -d --no-deps pkgly ||
+           ! "${COMPOSE_CMD[@]}" exec -T test-runner curl --retry 8 --retry-connrefused --retry-delay 1 -fs "$PKGLY_INTERNAL_URL/health" >/dev/null; then
+            suite_passed=0
+        fi
+    elif "${COMPOSE_CMD[@]}" exec -T test-runner bash "/tests/test_${suite}.sh"; then
         suite_passed=1
     fi
 

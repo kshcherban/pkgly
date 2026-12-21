@@ -783,7 +783,73 @@ async fn handle_repo_request_core(
                 is_npm_proxy_like,
             );
 
-        if requires_auth && !is_authenticated {
+        let protected_terraform = matches!(repository, DynRepository::Terraform(_))
+            && crate::repository::terraform::tickets::requires_ticket(
+                repository.visibility(),
+                auth_config.enabled,
+            );
+        if (requires_auth || protected_terraform) && !is_authenticated {
+            // Terraform download tickets authorize single artifact GET/HEAD requests
+            // because Terraform does not send credentials on mirror archive or registry checksum fetches.
+            if is_read_operation
+                && matches!(repository, DynRepository::Terraform(_))
+                && crate::repository::terraform::tickets::is_terraform_ticket_artifact_path(
+                    &path.to_string(),
+                )
+                && let Some(raw_ticket) =
+                    crate::repository::terraform::tickets::extract_ticket_from_query(
+                        request.parts.uri.query(),
+                    )
+            {
+                let consume = method == Method::GET;
+                let ticket_result =
+                    crate::repository::terraform::tickets::validate_and_maybe_consume_ticket(
+                        &site.database,
+                        repository.id(),
+                        &path.to_string(),
+                        &raw_ticket,
+                        consume,
+                    )
+                    .await;
+                if let Ok(Some(validated)) = ticket_result {
+                    let permitted =
+                        crate::repository::terraform::tickets::recheck_ticket_permissions(
+                            &site.database,
+                            &validated,
+                        )
+                        .await
+                        .unwrap_or(false);
+                    if permitted {
+                        let mut ticket_request = request;
+                        ticket_request.parts.extensions.insert(validated);
+                        let response = match method {
+                            Method::GET => {
+                                repository
+                                    .handle_get(ticket_request)
+                                    .instrument(trace.span.clone())
+                                    .await
+                            }
+                            _ => {
+                                repository
+                                    .handle_head(ticket_request)
+                                    .instrument(trace.span.clone())
+                                    .await
+                            }
+                        };
+                        match &response {
+                            Ok(_) => trace.ok(),
+                            Err(err) => trace.error(err),
+                        }
+                        return match response {
+                            Ok(response) => Ok(response.into_response_default()),
+                            Err(err) => {
+                                error!(?err, "Failed to handle ticket-authorized request");
+                                Ok(err.into_response())
+                            }
+                        };
+                    }
+                }
+            }
             if let Some(ctx) = &audit_ctx {
                 ctx.set_audit_action(
                     npm_audit_action

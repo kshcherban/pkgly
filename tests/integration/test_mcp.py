@@ -141,7 +141,8 @@ def create_repositories(admin, storage):
 
 def check_local_and_management_actions(admin, storage, repositories):
     listing = admin.request("tools/list", {})["result"]["tools"]
-    assert len(listing) == 38, len(listing)
+    assert len(listing) == 39, len(listing)
+    assert any(tool["name"] == "package_upload_terraform" for tool in listing)
     assert admin.tool("auth_whoami")["username"] == "admin"
     assert admin.tool("storage_get", {"id": storage["id"]})["name"] == storage["name"]
     assert any(item["id"] == storage["id"] for item in admin.tool("storage_list")["items"])
