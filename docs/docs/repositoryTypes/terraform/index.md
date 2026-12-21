@@ -1,9 +1,5 @@
 # Terraform Provider Repositories
 
-::: warning Experimental
-Terraform provider repository support is currently marked experimental until the full end-to-end Terraform CLI acceptance suite passes.
-:::
-
 Pkgly supports Terraform providers through the `terraform` repository type in **Hosted** and **Proxy** modes.
 
 | Capability | Hosted | Proxy |

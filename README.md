@@ -40,6 +40,7 @@ Use `--dir PATH` and `--port PORT` to customize a fresh installation. Re-running
 | --- | --- | --- |
 | npm, Maven, Python, Composer, Go, RubyGems | Yes | Yes |
 | Docker / OCI, Debian, NuGet | Yes | Yes |
+| [Terraform providers](docs/docs/repositoryTypes/terraform/index.md) | Yes | Yes |
 | Cargo, Helm | Yes | No |
 
 Virtual repositories aggregate supported repositories behind one URL. Availability varies by format; see the [repository guides](https://docs.pkgly.dev/repositoryTypes/) for client configuration and supported modes.
