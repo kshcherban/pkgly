@@ -106,5 +106,62 @@ export function createBrowseFileRoute(
   if (format === "terraform" && kind === "proxy" && path.startsWith("terraform-proxy-cache/")) {
     return null;
   }
+  if (format === "ansible") {
+    const logicalRoot = `${repository.storage_name}/${repository.name}`;
+    const relativePath =
+      directory === logicalRoot
+        ? fileName
+        : directory.startsWith(`${logicalRoot}/`)
+          ? `${directory.slice(logicalRoot.length + 1)}/${fileName}`
+          : buildRelativeFilePath(currentPath, fileName);
+    if (relativePath.startsWith("ansible-proxy-cache/metadata/")) {
+      return null;
+    }
+    let artifactPath = relativePath;
+    if (artifactPath.startsWith("ansible-proxy-cache/")) {
+      if (kind !== "proxy") {
+        return null;
+      }
+      artifactPath = artifactPath.slice("ansible-proxy-cache/".length);
+    }
+    const rawParts = artifactPath.split("/");
+    const parts =
+      rawParts.length === 6 && rawParts[3] === "revisions"
+        ? [rawParts[0], rawParts[1], rawParts[2], rawParts[5]]
+        : rawParts;
+    if (parts.length === 4 && parts[0] === "collections") {
+      const [, namespace, name, file] = parts;
+      if (!namespace || !name || !file) {
+        return null;
+      }
+      const suffix = ".tar.gz";
+      const prefix = `${namespace}-${name}-`;
+      if (!file.endsWith(suffix) || !file.startsWith(prefix)) {
+        return null;
+      }
+      const version = file.slice(prefix.length, -suffix.length);
+      if (!version) {
+        return null;
+      }
+      return createRepositoryRoute(
+        repository,
+        `api/v3/collections/artifacts/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/${encodeURIComponent(version)}.tar.gz`,
+      );
+    }
+    if (parts.length === 4 && parts[0] === "roles") {
+      const [, namespace, name, file] = parts;
+      if (!namespace || !name || !file || !file.endsWith(".tar.gz")) {
+        return null;
+      }
+      return createRepositoryRoute(
+        repository,
+        `api/v1/roles/artifacts/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/${encodeURIComponent(file)}`,
+      );
+    }
+    if (relativePath.startsWith("ansible-proxy-cache/")) {
+      return null;
+    }
+    return createRepositoryRoute(repository, path);
+  }
   return createRepositoryRoute(repository, path);
 }

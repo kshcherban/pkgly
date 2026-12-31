@@ -403,6 +403,13 @@ async fn resolve_repository_kind(
             crate::repository::terraform::TerraformRepositoryConfigType::get_type_static(),
         )
         .await
+    } else if repo_type.eq_ignore_ascii_case("ansible") {
+        load_proxy_kind::<crate::repository::ansible::AnsibleRepositoryConfig>(
+            repository,
+            site,
+            crate::repository::ansible::AnsibleRepositoryConfigType::get_type_static(),
+        )
+        .await
     } else {
         Ok(None)
     }
@@ -504,6 +511,15 @@ impl ProxyKindClassifier for crate::repository::deb::DebRepositoryConfig {
 }
 
 impl ProxyKindClassifier for crate::repository::terraform::TerraformRepositoryConfig {
+    fn proxy_kind_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Hosted(_) => Some("hosted"),
+            Self::Proxy(_) => Some("proxy"),
+        }
+    }
+}
+
+impl ProxyKindClassifier for crate::repository::ansible::AnsibleRepositoryConfig {
     fn proxy_kind_label(&self) -> Option<&'static str> {
         match self {
             Self::Hosted(_) => Some("hosted"),

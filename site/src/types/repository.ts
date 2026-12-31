@@ -10,6 +10,7 @@ import DockerConfig from "@/components/nr/repository/types/docker/DockerConfig.v
 import RubyConfig from "@/components/nr/repository/types/ruby/RubyConfig.vue";
 import NugetConfig from "@/components/nr/repository/types/nuget/NugetConfig.vue";
 import TerraformConfig from "@/components/nr/repository/types/terraform/TerraformConfig.vue";
+import AnsibleConfig from "@/components/nr/repository/types/ansible/AnsibleConfig.vue";
 
 import type { Component } from "vue";
 import RepositoryAuthConfig from "@/components/admin/repository/configs/RepositoryAuthConfig.vue";
@@ -27,6 +28,7 @@ import { CargoFrontendDefinition } from "@/components/nr/repository/types/cargo/
 import { DebFrontendDefinition } from "@/components/nr/repository/types/deb/deb";
 import { NugetFrontendDefinition } from "@/components/nr/repository/types/nuget/nuget";
 import { TerraformFrontendDefinition } from "@/components/nr/repository/types/terraform/terraform";
+import { AnsibleFrontendDefinition } from "@/components/nr/repository/types/ansible/ansible";
 import NPMConfig from "@/components/nr/repository/types/npm/NPMConfig.vue";
 import type { RepositoryActionsType } from "./user";
 export { createRepositoryRoute } from "./repositoryRoute";
@@ -147,6 +149,11 @@ export const configTypes: ConfigType[] = [
     title: "Terraform Repository Config",
     component: TerraformConfig,
   },
+  {
+    name: "ansible",
+    title: "Ansible Repository Config",
+    component: AnsibleConfig,
+  },
 ];
 export interface RepositoryIconDef {
   name: string;
@@ -180,6 +187,7 @@ export const repositoryTypes: FrontendRepositoryType[] = [
   DebFrontendDefinition,
   NugetFrontendDefinition,
   TerraformFrontendDefinition,
+  AnsibleFrontendDefinition,
 ];
 
 const packageViewRepositoryTypeSet = new Set(

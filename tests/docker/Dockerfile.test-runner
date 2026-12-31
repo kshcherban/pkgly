@@ -151,5 +151,11 @@ RUN arch="$(dpkg --print-architecture)" \
     && unzip /tmp/terraform.zip terraform -d /usr/local/bin \
     && rm /tmp/terraform.zip
 
+# Install real ansible-galaxy clients for hosted/proxy integration tests.
+RUN python3 -m venv /opt/ansible-2.18 \
+    && /opt/ansible-2.18/bin/pip install --no-cache-dir ansible-core==2.18.6 'cryptography<51' \
+    && python3 -m venv /opt/ansible-2.22 \
+    && /opt/ansible-2.22/bin/pip install --no-cache-dir ansible-core==2.22.1 'cryptography<51'
+
 # Default command (can be overridden)
 CMD ["/bin/bash"]

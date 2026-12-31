@@ -12,3 +12,5 @@
 - [Debian](./deb/index.md)
 - [NuGet](./nuget/index.md)
 - [Terraform](./terraform/index.md)
+
+- [Ansible Galaxy](./ansible/index.md)

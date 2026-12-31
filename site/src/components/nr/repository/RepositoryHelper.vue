@@ -13,6 +13,7 @@ import MavenRepositoryHelper from "./types/maven/MavenRepositoryHelper.vue";
 import PythonRepositoryHelper from "./types/python/PythonRepositoryHelper.vue";
 import PhpRepositoryHelper from "./types/php/PhpRepositoryHelper.vue";
 import NpmRepositoryHelper from "./types/npm/NpmRepositoryHelper.vue";
+import AnsibleProjectHelper from "./types/ansible/AnsibleProjectHelper.vue";
 
 const props = defineProps({
   repository: {
@@ -40,6 +41,10 @@ const helpers = [
   {
     type: "npm",
     component: NpmRepositoryHelper,
+  },
+  {
+    type: "ansible",
+    component: AnsibleProjectHelper,
   },
 ];
 const repositoryHelper = computed(() => {

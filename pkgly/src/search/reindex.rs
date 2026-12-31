@@ -8,10 +8,10 @@ use uuid::Uuid;
 use crate::{
     app::Pkgly,
     repository::{
-        DynRepository, Repository, cargo::CargoRegistry, deb::DebRepository,
-        docker::DockerRegistry, go::GoRepository, helm::HelmRepository, maven::MavenRepository,
-        npm::NPMRegistry, php::PhpRepository, python::PythonRepository, ruby::RubyRepository,
-        terraform::TerraformRepository,
+        DynRepository, Repository, ansible::AnsibleRepository, cargo::CargoRegistry,
+        deb::DebRepository, docker::DockerRegistry, go::GoRepository, helm::HelmRepository,
+        maven::MavenRepository, npm::NPMRegistry, php::PhpRepository, python::PythonRepository,
+        ruby::RubyRepository, terraform::TerraformRepository,
     },
 };
 
@@ -36,6 +36,8 @@ pub enum ReindexKind {
     RubyHosted,
     TerraformHosted,
     TerraformProxy,
+    AnsibleHosted,
+    AnsibleProxy,
 }
 
 impl ReindexKind {
@@ -99,6 +101,12 @@ impl ReindexKind {
             ) | (
                 ReindexKind::TerraformProxy,
                 DynRepository::Terraform(TerraformRepository::Proxy(_))
+            ) | (
+                ReindexKind::AnsibleHosted,
+                DynRepository::Ansible(AnsibleRepository::Hosted(_))
+            ) | (
+                ReindexKind::AnsibleProxy,
+                DynRepository::Ansible(AnsibleRepository::Proxy(_))
             )
         )
     }
@@ -124,6 +132,8 @@ impl ReindexKind {
             ReindexKind::RubyHosted => "ruby-hosted",
             ReindexKind::TerraformHosted => "terraform-hosted",
             ReindexKind::TerraformProxy => "terraform-proxy",
+            ReindexKind::AnsibleHosted => "ansible-hosted",
+            ReindexKind::AnsibleProxy => "ansible-proxy",
         }
     }
 }
@@ -181,6 +191,15 @@ async fn reindex_package_file_catalog(
             processed += crate::repository::terraform::catalog::reindex_terraform_version(
                 &site.database,
                 &repository.get_storage(),
+                version,
+            )
+            .await?;
+            continue;
+        }
+        if let DynRepository::Ansible(_) = repository {
+            processed += crate::repository::ansible::catalog::reindex_ansible_version(
+                &site.database,
+                repository.id(),
                 version,
             )
             .await?;

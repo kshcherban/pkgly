@@ -184,6 +184,8 @@ enum PackageStrategy {
     NugetVirtual,
     TerraformHosted,
     TerraformProxy,
+    AnsibleHosted,
+    AnsibleProxy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ enum CatalogDeletionMode {
     None,
     ExactPath,
     StripLastSegment,
+    AnsibleArtifact,
 }
 
 fn package_strategy(repository: &DynRepository) -> PackageStrategy {
@@ -240,6 +243,14 @@ fn package_strategy(repository: &DynRepository) -> PackageStrategy {
                 PackageStrategy::TerraformProxy
             }
         },
+        DynRepository::Ansible(ansible_repo) => match ansible_repo {
+            crate::repository::ansible::AnsibleRepository::Hosted(_) => {
+                PackageStrategy::AnsibleHosted
+            }
+            crate::repository::ansible::AnsibleRepository::Proxy(_) => {
+                PackageStrategy::AnsibleProxy
+            }
+        },
     }
 }
 
@@ -258,6 +269,7 @@ fn catalog_deletion_mode(repository: &DynRepository) -> CatalogDeletionMode {
             _ => CatalogDeletionMode::None,
         },
         DynRepository::Php(_) => CatalogDeletionMode::ExactPath,
+        DynRepository::Ansible(_) => CatalogDeletionMode::AnsibleArtifact,
         DynRepository::Deb(_) => CatalogDeletionMode::ExactPath,
         DynRepository::Ruby(_) => CatalogDeletionMode::ExactPath,
         DynRepository::Maven(_) => CatalogDeletionMode::StripLastSegment,
@@ -274,7 +286,7 @@ fn catalog_deletion_mode(repository: &DynRepository) -> CatalogDeletionMode {
 fn derive_version_path(cache_path: &str, mode: CatalogDeletionMode) -> Option<String> {
     match mode {
         CatalogDeletionMode::None => None,
-        CatalogDeletionMode::ExactPath => {
+        CatalogDeletionMode::ExactPath | CatalogDeletionMode::AnsibleArtifact => {
             let trimmed = cache_path.trim().trim_end_matches('/');
             if trimmed.is_empty() {
                 None
@@ -370,6 +382,76 @@ async fn lock_npm_deletion_projects(
         }
     }
     Ok(inferred_latest)
+}
+
+async fn delete_ansible_version_records_by_path(
+    database: &PgPool,
+    repository_id: Uuid,
+    version_paths: &HashSet<String>,
+    include_descendants: bool,
+) -> Result<u64, sqlx::Error> {
+    let normalized = normalize_catalog_paths(version_paths);
+    if normalized.is_empty() {
+        return Ok(0);
+    }
+    let mut transaction = database.begin().await?;
+    let mut total_deleted = 0u64;
+    for path in normalized {
+        let (parent, filename) = path
+            .rsplit_once('/')
+            .map(|(parent, filename)| (parent.to_string(), filename.to_string()))
+            .unwrap_or_else(|| (String::new(), path.clone()));
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            DELETE FROM project_versions v
+            WHERE v.repository_id = $1
+              AND (
+                LOWER(RTRIM(v.path, '/')) = $2
+                OR ($3 AND starts_with(LOWER(RTRIM(v.path, '/')), $2 || '/'))
+                OR EXISTS (
+                    SELECT 1 FROM package_files f
+                    WHERE f.project_version_id = v.id
+                      AND LOWER(RTRIM(f.path, '/')) = $2
+                )
+                OR (
+                    $4 <> ''
+                    AND LOWER(RTRIM(v.path, '/')) = $4
+                    AND LOWER(COALESCE(v.extra->'extra'->>'filename', '')) = $5
+                )
+              )
+            RETURNING v.id
+            "#,
+        )
+        .bind(repository_id)
+        .bind(&path)
+        .bind(include_descendants)
+        .bind(&parent)
+        .bind(&filename)
+        .fetch_all(&mut *transaction)
+        .await?;
+        total_deleted += rows.len() as u64;
+        sqlx::query(
+            r#"
+            UPDATE package_files
+            SET deleted_at = NOW(), updated_at = NOW()
+            WHERE repository_id = $1
+              AND deleted_at IS NULL
+              AND (
+                LOWER(RTRIM(path, '/')) = $2
+                OR ($3 AND starts_with(LOWER(RTRIM(path, '/')), $2 || '/'))
+                OR project_version_id = ANY($4)
+              )
+            "#,
+        )
+        .bind(repository_id)
+        .bind(&path)
+        .bind(include_descendants)
+        .bind(&rows)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(total_deleted)
 }
 
 async fn sql_delete_project_versions(
@@ -740,7 +822,9 @@ fn is_valid_cache_path(path: &str, strategy: PackageStrategy) -> bool {
         | PackageStrategy::GoProxy
         | PackageStrategy::DebHosted
         | PackageStrategy::TerraformHosted
-        | PackageStrategy::TerraformProxy => is_valid_repository_path(path),
+        | PackageStrategy::TerraformProxy
+        | PackageStrategy::AnsibleHosted
+        | PackageStrategy::AnsibleProxy => is_valid_repository_path(path),
     }
 }
 
@@ -1602,24 +1686,43 @@ pub async fn delete_cached_package_paths(
         }
     }
 
-    if catalog_mode != CatalogDeletionMode::None {
-        let clear_npm_tags = matches!(strategy, PackageStrategy::NpmHosted);
-        delete_version_records_by_path(
-            &site.database,
-            repository.id(),
-            &catalog_targets,
-            false,
-            clear_npm_tags,
-        )
-        .await?;
-        delete_version_records_by_path(
-            &site.database,
-            repository.id(),
-            &catalog_trees,
-            true,
-            clear_npm_tags,
-        )
-        .await?;
+    match catalog_mode {
+        CatalogDeletionMode::None => {}
+        CatalogDeletionMode::AnsibleArtifact => {
+            delete_ansible_version_records_by_path(
+                &site.database,
+                repository.id(),
+                &catalog_targets,
+                false,
+            )
+            .await?;
+            delete_ansible_version_records_by_path(
+                &site.database,
+                repository.id(),
+                &catalog_trees,
+                true,
+            )
+            .await?;
+        }
+        _ => {
+            let clear_npm_tags = matches!(strategy, PackageStrategy::NpmHosted);
+            delete_version_records_by_path(
+                &site.database,
+                repository.id(),
+                &catalog_targets,
+                false,
+                clear_npm_tags,
+            )
+            .await?;
+            delete_version_records_by_path(
+                &site.database,
+                repository.id(),
+                &catalog_trees,
+                true,
+                clear_npm_tags,
+            )
+            .await?;
+        }
     }
     if !deleted_paths.is_empty() {
         let mut paths: Vec<String> = deleted_paths.into_iter().collect();

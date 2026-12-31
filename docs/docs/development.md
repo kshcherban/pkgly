@@ -60,6 +60,10 @@ Run `./tests/run_integration_tests.sh terraform` with the integration images bui
 
 The suite checks that login requests reach authentication over native HTTPS. It repeats the mirror installation with upstream DNS blocked, checks the lock file and restores the shared HTTP endpoint for subsequent suites.
 
+## Ansible integration tests
+
+Run `./tests/run_integration_tests.sh ansible` with the integration images built. The runner installs real `ansible-core` 2.18 and 2.22 clients in `/opt/ansible-2.18` and `/opt/ansible-2.22` and exercises hosted collection publishing/polling/install with dependencies, hosted role upload/install, proxy collection and role installs from a hosted Pkgly upstream (including an empty first upstream route and paginated role search), real public Galaxy collection/role installs including GitHub codeload redirects, page-two collection installs with both clients, and S3 hosted overwrite preservation of an already indexed proxy cache. Cache files are verified under `/pkgly-storage/<storage>/<repository-id>/ansible-proxy-cache/`; hosted overwrite revisions are stored under the project's `revisions/` directory until commit succeeds.
+
 ## Tracing and logging
 
 The development stack enables OpenTelemetry tracing and sends traces to Jaeger. Open `http://localhost:16686` and select the `pkgly` service to inspect requests.

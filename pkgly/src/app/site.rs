@@ -34,6 +34,7 @@ use crate::{
     repository::{
         DynRepository, RepositoryAuthConfig, RepositoryAuthConfigType, RepositoryType,
         StagingConfig,
+        ansible::{AnsibleRepositoryConfigType, AnsibleRepositoryType},
         cargo::{CargoRepositoryConfigType, CargoRepositoryType},
         deb::{DebRepositoryConfigType, DebRepositoryType},
         docker::{DockerPushRulesConfigType, DockerRegistryConfigType, DockerRepositoryType},
@@ -926,6 +927,7 @@ pub static REPOSITORY_CONFIG_TYPES: &[&dyn RepositoryConfigType] = &[
     &DebRepositoryConfigType,
     &RubyRepositoryConfigType,
     &TerraformRepositoryConfigType,
+    &AnsibleRepositoryConfigType,
     &RepositoryAuthConfigType,
     &PackageRetentionConfigType,
 ];
@@ -943,4 +945,5 @@ pub static REPOSITORY_TYPES: &[&dyn RepositoryType] = &[
     &DebRepositoryType,
     &RubyRepositoryType,
     &TerraformRepositoryType,
+    &AnsibleRepositoryType,
 ];
