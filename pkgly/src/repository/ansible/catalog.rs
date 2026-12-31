@@ -569,9 +569,9 @@ pub async fn list_role_projects_with_versions(
     let projects: Vec<DBProject> = sqlx::query_as(
         "SELECT * FROM projects \
          WHERE repository_id = $1 AND scope = 'role' \
-           AND ($2::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key) FROM 6), '.', 1) = LOWER($2)) \
-           AND ($3::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key) FROM 6), '.', 2) = LOWER($3)) \
-         ORDER BY LOWER(key)",
+           AND ($2::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key COLLATE \"C\") FROM 6), '.', 1) = LOWER($2 COLLATE \"C\")) \
+           AND ($3::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key COLLATE \"C\") FROM 6), '.', 2) = LOWER($3 COLLATE \"C\")) \
+         ORDER BY LOWER(key COLLATE \"C\")",
     )
     .bind(repository_id)
     .bind(owner_filter)

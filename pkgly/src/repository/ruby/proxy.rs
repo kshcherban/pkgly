@@ -243,10 +243,122 @@ async fn fetch_and_cache_if_missing(
     Ok(CacheThroughOutcome::Fetched { size })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteRange {
+    start: u64,
+    end: Option<u64>,
+}
+
+fn parse_single_byte_range(range: &str) -> Option<ByteRange> {
+    let spec = range.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end_trimmed = end_str.trim();
+    let end = if end_trimmed.is_empty() {
+        None
+    } else {
+        Some(end_trimmed.parse::<u64>().ok()?)
+    };
+    Some(ByteRange { start, end })
+}
+
 fn range_start_bytes(range: &str) -> Option<u64> {
-    let range = range.strip_prefix("bytes=")?;
-    let (start, _end) = range.split_once('-')?;
-    start.trim().parse::<u64>().ok()
+    parse_single_byte_range(range).map(|r| r.start)
+}
+
+async fn cached_range_outcome(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    path: &StoragePath,
+    range: &str,
+) -> Result<Option<RangeFetchOutcome>, RubyRepositoryError> {
+    use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
+
+    let Some(nr_storage::StorageFile::File { meta, content }) =
+        storage.open_file(repository_id, path).await?
+    else {
+        return Ok(None);
+    };
+
+    let file_size = meta.file_type().file_size;
+    let mut headers = http::HeaderMap::new();
+    headers.insert(ACCEPT_RANGES, http::HeaderValue::from_static("bytes"));
+    if let Some(etag) = meta.file_type().file_hash.sha2_256.as_deref() {
+        if let Ok(value) = http::HeaderValue::from_str(etag) {
+            headers.insert(ETAG, value);
+        }
+    }
+    if let Some(mime_type) = &meta.file_type().mime_type {
+        if let Ok(value) = http::HeaderValue::from_str(&mime_type.to_string()) {
+            headers.insert(CONTENT_TYPE, value);
+        }
+    }
+
+    if let Some(byte_range) = parse_single_byte_range(range) {
+        if byte_range.start >= file_size || byte_range.end.is_some_and(|end| end < byte_range.start)
+        {
+            if let Ok(value) = http::HeaderValue::from_str(&format!("bytes */{file_size}")) {
+                headers.insert(CONTENT_RANGE, value);
+            }
+            return Ok(Some(RangeFetchOutcome {
+                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                headers,
+                body: Bytes::new(),
+            }));
+        }
+
+        let last_byte = byte_range
+            .end
+            .map_or(file_size - 1, |end| end.min(file_size - 1));
+        let size_hint = usize::try_from(file_size)
+            .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+        let full = content
+            .read_to_vec(size_hint)
+            .await
+            .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+        let start_idx = usize::try_from(byte_range.start)
+            .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+        let end_idx = usize::try_from(last_byte)
+            .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?
+            .min(full.len().saturating_sub(1));
+        let slice = full
+            .get(start_idx..=end_idx)
+            .map(Bytes::copy_from_slice)
+            .unwrap_or_default();
+
+        if let Ok(value) = http::HeaderValue::from_str(&format!(
+            "bytes {}-{last_byte}/{file_size}",
+            byte_range.start
+        )) {
+            headers.insert(CONTENT_RANGE, value);
+        }
+        if let Ok(value) = http::HeaderValue::from_str(&slice.len().to_string()) {
+            headers.insert(CONTENT_LENGTH, value);
+        }
+        return Ok(Some(RangeFetchOutcome {
+            status: StatusCode::PARTIAL_CONTENT,
+            headers,
+            body: slice,
+        }));
+    }
+
+    let size_hint = usize::try_from(file_size)
+        .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+    let full = content
+        .read_to_vec(size_hint)
+        .await
+        .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+    if let Ok(value) = http::HeaderValue::from_str(&full.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, value);
+    }
+    Ok(Some(RangeFetchOutcome {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::from(full),
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -276,15 +388,66 @@ async fn fetch_range_and_maybe_append(
     };
 
     let response =
-        crate::utils::upstream::send(client, client.get(url.clone()).header(RANGE, range))
+        match crate::utils::upstream::send(client, client.get(url.clone()).header(RANGE, range))
             .await
-            .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+        {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some(fallback) =
+                    cached_range_outcome(storage, repository_id, path, range).await?
+                {
+                    warn!(
+                        %url,
+                        path = %path.to_string(),
+                        range = %range,
+                        error = %err,
+                        "Upstream unavailable for ruby range request; serving from cache"
+                    );
+                    tracing::Span::current()
+                        .record("nr.ruby.cache.outcome", "range_cache_fallback");
+                    return Ok(fallback);
+                }
+                return Err(RubyRepositoryError::Other(Box::new(
+                    OtherInternalError::new(err),
+                )));
+            }
+        };
     let status = response.status();
+    if status.is_server_error() {
+        if let Some(fallback) = cached_range_outcome(storage, repository_id, path, range).await? {
+            warn!(
+                %url,
+                path = %path.to_string(),
+                range = %range,
+                %status,
+                "Upstream returned server error for ruby range request; serving from cache"
+            );
+            tracing::Span::current().record("nr.ruby.cache.outcome", "range_cache_fallback");
+            return Ok(fallback);
+        }
+    }
     let headers = response.headers().clone();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|err| RubyRepositoryError::Other(Box::new(OtherInternalError::new(err))))?;
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(err) => {
+            if let Some(fallback) =
+                cached_range_outcome(storage, repository_id, path, range).await?
+            {
+                warn!(
+                    %url,
+                    path = %path.to_string(),
+                    range = %range,
+                    error = %err,
+                    "Failed reading upstream ruby range body; serving from cache"
+                );
+                tracing::Span::current().record("nr.ruby.cache.outcome", "range_cache_fallback");
+                return Ok(fallback);
+            }
+            return Err(RubyRepositoryError::Other(Box::new(
+                OtherInternalError::new(err),
+            )));
+        }
+    };
 
     if status == StatusCode::PARTIAL_CONTENT {
         if let Some(start) = range_start_bytes(range) {

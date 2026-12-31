@@ -800,3 +800,161 @@ async fn declared_version_wins_over_a_misleading_tarball_filename() {
     assert_eq!(recorded[0].version.as_deref(), Some("2.0.0"));
     assert_eq!(recorded[0].upstream_digest.as_deref(), Some("sha512-Ag=="));
 }
+
+#[tokio::test]
+async fn offline_registry_root_returns_minimal_valid_json_when_uncached() {
+    let storage = test_storage().await;
+    let repository_id = Uuid::new_v4();
+    let root = StoragePath::default();
+
+    let get_resp = super::serve_cached_registry_root(&storage, repository_id, &root, true)
+        .await
+        .expect("offline root GET succeeds")
+        .into_response_default();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let body = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "db_name": "registry" }));
+
+    let head_resp = super::serve_cached_registry_root(&storage, repository_id, &root, false)
+        .await
+        .expect("offline root HEAD succeeds")
+        .into_response_default();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let head_body = to_bytes(head_resp.into_body(), usize::MAX).await.unwrap();
+    assert!(head_body.is_empty());
+}
+
+#[tokio::test]
+async fn offline_registry_root_serves_cached_document_when_present() {
+    let storage = test_storage().await;
+    let repository_id = Uuid::new_v4();
+    let root = StoragePath::default();
+    let cached = br#"{"db_name":"custom-upstream","doc_count":42}"#;
+
+    super::cache_registry_root(&storage, repository_id, &root, b"<html>not json</html>").await;
+    let uncached = super::serve_cached_registry_root(&storage, repository_id, &root, true)
+        .await
+        .unwrap()
+        .into_response_default();
+    let uncached_body = to_bytes(uncached.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(uncached_body.as_ref(), br#"{"db_name":"registry"}"#);
+
+    super::cache_registry_root(&storage, repository_id, &root, cached).await;
+    // Saving again must not fail on PathCollision.
+    super::cache_registry_root(&storage, repository_id, &root, cached).await;
+
+    let get_resp = super::serve_cached_registry_root(&storage, repository_id, &root, true)
+        .await
+        .unwrap()
+        .into_response_default();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let body = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), cached);
+
+    let head_resp = super::serve_cached_registry_root(&storage, repository_id, &root, false)
+        .await
+        .unwrap()
+        .into_response_default();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn offline_registry_root_falls_back_to_legacy_root_cache() {
+    let storage = test_storage().await;
+    let repository_id = Uuid::new_v4();
+    let root = StoragePath::default();
+    let legacy = br#"{"db_name":"legacy-root"}"#;
+
+    storage
+        .save_file(
+            repository_id,
+            FileContent::Bytes(Bytes::from_static(legacy)),
+            &StoragePath::from("metadata/root.json"),
+        )
+        .await
+        .unwrap();
+
+    let get_resp = super::serve_cached_registry_root(&storage, repository_id, &root, true)
+        .await
+        .unwrap()
+        .into_response_default();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let body = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), legacy);
+}
+
+#[tokio::test]
+async fn offline_release_age_allows_cached_packument_and_blocks_missing_or_recent() {
+    let storage = test_storage().await;
+    let repository_id = Uuid::new_v4();
+    let policy = test_release_age_policy();
+    let path = StoragePath::from("demo");
+    let cache_path = metadata_cache_path_for_npm_proxy(&path);
+    let fresh = Utc::now().to_rfc3339();
+    let packument = serde_json::json!({
+        "name": "demo",
+        "versions": { "1.0.0": {}, "2.0.0": {} },
+        "time": { "1.0.0": "2020-01-01T00:00:00.000Z", "2.0.0": fresh }
+    });
+    storage
+        .save_file(
+            repository_id,
+            FileContent::Bytes(Bytes::from(serde_json::to_vec(&packument).unwrap())),
+            &cache_path,
+        )
+        .await
+        .unwrap();
+
+    let file = super::open_cached_file(&storage, repository_id, &cache_path, Some(&path))
+        .await
+        .unwrap()
+        .expect("cached packument");
+    let (reader, meta) = file.file().unwrap();
+    let bytes = reader
+        .read_to_vec(meta.file_type.file_size as usize)
+        .await
+        .unwrap();
+    assert!(release_age::version_allowed(
+        &bytes,
+        "1.0.0",
+        &policy,
+        Utc::now()
+    ));
+    assert!(!release_age::version_allowed(
+        &bytes,
+        "2.0.0",
+        &policy,
+        Utc::now()
+    ));
+    assert!(!release_age::version_allowed(
+        &bytes,
+        "3.0.0",
+        &policy,
+        Utc::now()
+    ));
+
+    // Missing packument remains strictly fail-closed.
+    let missing_path = StoragePath::from("uncached");
+    let missing_cache = metadata_cache_path_for_npm_proxy(&missing_path);
+    assert!(
+        super::open_cached_file(&storage, repository_id, &missing_cache, Some(&missing_path))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

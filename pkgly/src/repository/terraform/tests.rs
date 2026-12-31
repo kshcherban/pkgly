@@ -469,3 +469,252 @@ async fn local_archive_rejects_mismatched_sizes_before_serving_get_or_head() {
         ));
     }
 }
+
+#[test]
+fn offline_fallback_eligibility_includes_bad_gateway_but_not_not_found_or_integrity() {
+    use super::{
+        TerraformRepositoryError::*,
+        proxy::{can_fallback_to_cache, transient},
+    };
+    assert!(transient(&Unavailable("unreachable".into())));
+    assert!(transient(&GatewayTimeout("timeout".into())));
+    assert!(!transient(&IntegrityFailed("changed".into())));
+    assert!(!transient(&NotFound("missing".into())));
+
+    assert!(can_fallback_to_cache(&Unavailable("unreachable".into())));
+    assert!(can_fallback_to_cache(&GatewayTimeout("timeout".into())));
+    assert!(can_fallback_to_cache(&BadGateway("egress blocked".into())));
+    assert!(!can_fallback_to_cache(&NotFound("missing".into())));
+    assert!(!can_fallback_to_cache(&IntegrityFailed("tampered".into())));
+}
+
+#[test]
+fn cached_json_outcome_falls_back_on_bad_gateway_and_invalid_json_but_keeps_404() {
+    use super::{
+        TerraformRepositoryError, proxy::handle_cached_json_outcome,
+        types::RegistryVersionsResponse,
+    };
+    use http::StatusCode;
+    use url::Url;
+
+    let url = Url::parse("https://registry.terraform.io/v1/providers/hashicorp/null/versions")
+        .expect("valid url");
+    let stale_doc = RegistryVersionsResponse {
+        versions: vec![super::types::ProviderVersion {
+            version: "3.2.3".to_string(),
+            protocols: vec!["5.0".to_string()],
+            platforms: vec![],
+        }],
+    };
+    let stale_entry = (serde_json::to_vec(&stale_doc).expect("serialize"), false);
+
+    // Non-connect / egress BadGateway falls back to stale cache.
+    let (resolved, should_write) = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Err(TerraformRepositoryError::BadGateway(
+            "egress blocked".into(),
+        )),
+        Some(&stale_entry),
+        |_, _| Ok(()),
+    )
+    .expect("should fall back on BadGateway");
+    assert_eq!(resolved.versions[0].version, "3.2.3");
+    assert!(!should_write);
+
+    // BadGateway without stale cache still propagates the error.
+    let err = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Err(TerraformRepositoryError::BadGateway(
+            "egress blocked".into(),
+        )),
+        None,
+        |_, _| Ok(()),
+    )
+    .expect_err("should fail without cache");
+    assert!(matches!(err, TerraformRepositoryError::BadGateway(_)));
+
+    // Corrupted HTML error page on 200 OK falls back to stale cache.
+    let (resolved, should_write) = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Ok((
+            StatusCode::OK,
+            b"<html>502 bad gateway</html>".to_vec(),
+            url.clone(),
+        )),
+        Some(&stale_entry),
+        |_, _| Ok(()),
+    )
+    .expect("should fall back on invalid JSON");
+    assert_eq!(resolved.versions[0].version, "3.2.3");
+    assert!(!should_write);
+
+    // Invalid JSON without stale cache returns BadGateway.
+    let err = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Ok((StatusCode::OK, b"<html>error</html>".to_vec(), url.clone())),
+        None,
+        |_, _| Ok(()),
+    )
+    .expect_err("invalid JSON without cache should fail");
+    assert!(matches!(err, TerraformRepositoryError::BadGateway(_)));
+
+    // Explicit 404 stays authoritative even with stale cache.
+    let err = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Ok((StatusCode::NOT_FOUND, Vec::new(), url.clone())),
+        Some(&stale_entry),
+        |_, _| Ok(()),
+    )
+    .expect_err("404 must stay authoritative");
+    assert!(matches!(err, TerraformRepositoryError::NotFound(_)));
+
+    // Non-404 HTTP error status (e.g. 403) falls back to stale cache when present.
+    let (resolved, should_write) = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Ok((StatusCode::FORBIDDEN, Vec::new(), url.clone())),
+        Some(&stale_entry),
+        |_, _| Ok(()),
+    )
+    .expect("403 should fall back to stale cache");
+    assert_eq!(resolved.versions[0].version, "3.2.3");
+    assert!(!should_write);
+
+    // Valid 200 JSON updates cache.
+    let fresh_json = br#"{"versions":[{"version":"3.2.4","protocols":["5.0"],"platforms":[]}]}"#;
+    let (resolved, should_write) = handle_cached_json_outcome::<RegistryVersionsResponse>(
+        "versions.json",
+        Ok((StatusCode::OK, fresh_json.to_vec(), url)),
+        Some(&stale_entry),
+        |_, _| Ok(()),
+    )
+    .expect("fresh JSON should succeed");
+    assert_eq!(resolved.versions[0].version, "3.2.4");
+    assert!(should_write);
+}
+
+#[test]
+fn verified_release_fallback_handles_bad_gateway_and_preserves_404_and_integrity() {
+    use super::{TerraformRepositoryError, proxy::select_release_fallback};
+
+    let cached = sample_release();
+    let mut persisted = sample_release();
+    persisted.version = "3.2.2".to_string();
+
+    // BadGateway falls back to cached release first, then persisted.
+    let resolved = select_release_fallback(
+        &sample_address(),
+        &Version::parse("3.2.3").expect("version"),
+        TerraformRepositoryError::BadGateway("egress blocked".into()),
+        Some(cached.clone()),
+        Some(persisted.clone()),
+    )
+    .expect("should fall back on BadGateway");
+    assert_eq!(resolved.version, "3.2.3");
+
+    let resolved = select_release_fallback(
+        &sample_address(),
+        &Version::parse("3.2.3").expect("version"),
+        TerraformRepositoryError::BadGateway("egress blocked".into()),
+        None,
+        Some(persisted.clone()),
+    )
+    .expect("should fall back to persisted");
+    assert_eq!(resolved.version, "3.2.2");
+
+    // BadGateway with neither cache nor persisted returns the error.
+    let err = select_release_fallback(
+        &sample_address(),
+        &Version::parse("3.2.3").expect("version"),
+        TerraformRepositoryError::BadGateway("egress blocked".into()),
+        None,
+        None,
+    )
+    .expect_err("should fail without fallback");
+    assert!(matches!(err, TerraformRepositoryError::BadGateway(_)));
+
+    // NotFound and IntegrityFailed must never fall back.
+    let err = select_release_fallback(
+        &sample_address(),
+        &Version::parse("3.2.3").expect("version"),
+        TerraformRepositoryError::NotFound("gone".into()),
+        Some(cached.clone()),
+        Some(persisted.clone()),
+    )
+    .expect_err("404 must not fall back");
+    assert!(matches!(err, TerraformRepositoryError::NotFound(_)));
+
+    let err = select_release_fallback(
+        &sample_address(),
+        &Version::parse("3.2.3").expect("version"),
+        TerraformRepositoryError::IntegrityFailed("bad checksum".into()),
+        Some(cached),
+        Some(persisted),
+    )
+    .expect_err("integrity error must not fall back");
+    assert!(matches!(err, TerraformRepositoryError::IntegrityFailed(_)));
+}
+
+#[tokio::test]
+async fn list_cached_versions_from_storage_requires_at_least_one_archive() {
+    use super::{
+        catalog::save_release_metadata_to_storage, proxy::list_cached_versions_from_storage,
+    };
+    use crate::repository::test_helpers::test_storage;
+    use nr_core::storage::StoragePath;
+    use nr_storage::{FileContent, Storage};
+    use uuid::Uuid;
+
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let addr = sample_address();
+
+    // Empty storage returns no versions.
+    assert!(
+        list_cached_versions_from_storage(&storage, repo_id, &addr)
+            .await
+            .is_empty()
+    );
+
+    // Release 3.2.3 has both release.json and linux_amd64 archive.
+    let release_with_archive = sample_release();
+    save_release_metadata_to_storage(&storage, repo_id, &release_with_archive)
+        .await
+        .expect("save release metadata");
+    let archive_path = StoragePath::from(provider_archive_storage_path(
+        &addr,
+        &Version::parse("3.2.3").expect("version"),
+        "linux",
+        "amd64",
+    ));
+    storage
+        .save_file(
+            repo_id,
+            FileContent::Content(b"zipbytes".to_vec()),
+            &archive_path,
+        )
+        .await
+        .expect("save archive");
+
+    // Release 3.2.2 has release.json only (no archive on disk) and must be excluded.
+    let mut release_without_archive = sample_release();
+    release_without_archive.version = "3.2.2".to_string();
+    save_release_metadata_to_storage(&storage, repo_id, &release_without_archive)
+        .await
+        .expect("save release metadata without archive");
+
+    // Non-semver directory under provider path must be ignored.
+    storage
+        .save_file(
+            repo_id,
+            FileContent::Content(b"ignored".to_vec()),
+            &StoragePath::from(format!(
+                "providers/{}/not-a-version/release.json",
+                addr.project_key()
+            )),
+        )
+        .await
+        .expect("save non-version file");
+
+    let versions = list_cached_versions_from_storage(&storage, repo_id, &addr).await;
+    assert_eq!(versions, vec!["3.2.3".to_string()]);
+}

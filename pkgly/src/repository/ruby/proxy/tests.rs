@@ -195,3 +195,304 @@ async fn range_fetch_forwards_header_and_appends_when_suffix_matches_cache_size(
     let cached = read_cached(&storage, repo_id, &path).await;
     assert_eq!(cached, b"abcdef");
 }
+
+#[test]
+fn parse_single_byte_range_handles_valid_and_complex_headers() {
+    assert_eq!(
+        parse_single_byte_range("bytes=0-"),
+        Some(ByteRange {
+            start: 0,
+            end: None
+        })
+    );
+    assert_eq!(
+        parse_single_byte_range("bytes=10-25"),
+        Some(ByteRange {
+            start: 10,
+            end: Some(25),
+        })
+    );
+    assert_eq!(
+        parse_single_byte_range(" bytes=5 - 9 "),
+        Some(ByteRange {
+            start: 5,
+            end: Some(9),
+        })
+    );
+    assert_eq!(parse_single_byte_range("bytes=-10"), None);
+    assert_eq!(parse_single_byte_range("bytes=0-1, 4-5"), None);
+    assert_eq!(parse_single_byte_range("items=0-5"), None);
+    assert_eq!(parse_single_byte_range("bytes=abc-def"), None);
+}
+
+#[tokio::test]
+async fn cached_range_outcome_serves_206_416_and_200_correctly() {
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let path = StoragePath::from("versions");
+    storage
+        .save_file(
+            repo_id,
+            FileContent::Bytes(Bytes::from_static(b"0123456789")),
+            &path,
+        )
+        .await
+        .expect("seed cache");
+
+    // Open-ended range bytes=4-
+    let partial = cached_range_outcome(&storage, repo_id, &path, "bytes=4-")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(partial.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.body, Bytes::from_static(b"456789"));
+    assert_eq!(
+        partial
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 4-9/10")
+    );
+    assert_eq!(
+        partial
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("6")
+    );
+    assert_eq!(
+        partial
+            .headers
+            .get(http::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert!(partial.headers.get(http::header::ETAG).is_some());
+
+    // Bounded range bytes=2-5 (and clamped end bytes=8-99)
+    let bounded = cached_range_outcome(&storage, repo_id, &path, "bytes=2-5")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(bounded.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bounded.body, Bytes::from_static(b"2345"));
+    assert_eq!(
+        bounded
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 2-5/10")
+    );
+
+    let clamped = cached_range_outcome(&storage, repo_id, &path, "bytes=8-99")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(clamped.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(clamped.body, Bytes::from_static(b"89"));
+    assert_eq!(
+        clamped
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 8-9/10")
+    );
+
+    // start == file_size -> 416 Range Not Satisfiable (Bundler "no new data")
+    let eof = cached_range_outcome(&storage, repo_id, &path, "bytes=10-")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(eof.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(eof.body.is_empty());
+    assert_eq!(
+        eof.headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */10")
+    );
+
+    // start > file_size or end < start -> 416
+    let past_eof = cached_range_outcome(&storage, repo_id, &path, "bytes=20-")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(past_eof.status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let inverted = cached_range_outcome(&storage, repo_id, &path, "bytes=6-3")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(inverted.status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Complex / unparseable range -> 200 OK full cached file
+    let complex = cached_range_outcome(&storage, repo_id, &path, "bytes=0-1, 4-5")
+        .await
+        .expect("no error")
+        .expect("cached");
+    assert_eq!(complex.status, StatusCode::OK);
+    assert_eq!(complex.body, Bytes::from_static(b"0123456789"));
+    assert_eq!(
+        complex
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("10")
+    );
+
+    // Missing file -> None
+    let missing = cached_range_outcome(
+        &storage,
+        repo_id,
+        &StoragePath::from("info/missing"),
+        "bytes=0-",
+    )
+    .await
+    .expect("no error");
+    assert!(missing.is_none());
+}
+
+#[tokio::test]
+async fn range_fetch_falls_back_to_cache_on_upstream_5xx() {
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let path = StoragePath::from("versions");
+    storage
+        .save_file(
+            repo_id,
+            FileContent::Bytes(Bytes::from_static(b"abc\ndef\n")),
+            &path,
+        )
+        .await
+        .expect("seed cache");
+
+    let app = Router::new().route(
+        "/{*path}",
+        get(|| async {
+            ResponseBuilder::default()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .empty()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let upstream = ProxyURL::try_from(format!("http://{addr}")).expect("url");
+
+    let client = reqwest::Client::new();
+    let partial = fetch_range_and_maybe_append(
+        &client, &storage, repo_id, &upstream, &path, None, "bytes=4-",
+    )
+    .await
+    .expect("fallback succeeds");
+    assert_eq!(partial.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.body, Bytes::from_static(b"def\n"));
+    assert_eq!(
+        partial
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 4-7/8")
+    );
+
+    let eof = fetch_range_and_maybe_append(
+        &client, &storage, repo_id, &upstream, &path, None, "bytes=8-",
+    )
+    .await
+    .expect("eof fallback succeeds");
+    assert_eq!(eof.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        eof.headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */8")
+    );
+}
+
+#[tokio::test]
+async fn range_fetch_preserves_5xx_when_not_cached() {
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let path = StoragePath::from("info/uncached");
+
+    let app = Router::new().route(
+        "/{*path}",
+        get(|| async {
+            ResponseBuilder::default()
+                .status(StatusCode::BAD_GATEWAY)
+                .body("upstream down")
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let upstream = ProxyURL::try_from(format!("http://{addr}")).expect("url");
+
+    let client = reqwest::Client::new();
+    let outcome = fetch_range_and_maybe_append(
+        &client, &storage, repo_id, &upstream, &path, None, "bytes=0-",
+    )
+    .await
+    .expect("returns upstream status");
+    assert_eq!(outcome.status, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn range_fetch_falls_back_to_cache_on_transport_error() {
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let path = StoragePath::from("versions");
+    storage
+        .save_file(
+            repo_id,
+            FileContent::Bytes(Bytes::from_static(b"hello")),
+            &path,
+        )
+        .await
+        .expect("seed cache");
+
+    // Bind and immediately drop so the port refuses connections.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let upstream = ProxyURL::try_from(format!("http://{addr}")).expect("url");
+
+    let client = reqwest::Client::new();
+    let outcome = fetch_range_and_maybe_append(
+        &client, &storage, repo_id, &upstream, &path, None, "bytes=2-",
+    )
+    .await
+    .expect("fallback succeeds");
+    assert_eq!(outcome.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(outcome.body, Bytes::from_static(b"llo"));
+    assert_eq!(
+        outcome
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 2-4/5")
+    );
+}
+
+#[tokio::test]
+async fn range_fetch_returns_error_on_transport_failure_when_not_cached() {
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let path = StoragePath::from("info/missing");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let upstream = ProxyURL::try_from(format!("http://{addr}")).expect("url");
+
+    let client = reqwest::Client::new();
+    let result = fetch_range_and_maybe_append(
+        &client, &storage, repo_id, &upstream, &path, None, "bytes=0-",
+    )
+    .await;
+    assert!(result.is_err());
+}

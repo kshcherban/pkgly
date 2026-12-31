@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -36,7 +36,38 @@ use crate::{
 
 mod release_age;
 
-use release_age::{PublishTimes, UnlistedVersion};
+#[cfg(not(test))]
+use release_age::PublishTimes;
+use release_age::UnlistedVersion;
+#[cfg(test)]
+pub(super) use release_age::{PublishTimes, version_allowed};
+
+/// Relative upstream location resolved lazily only on a storage cache miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UpstreamTarget {
+    Flatcontainer(String),
+    Registration(String),
+}
+
+impl UpstreamTarget {
+    fn resolve(&self, resources: &ProxyResources) -> Result<Vec<Url>, NugetError> {
+        match self {
+            Self::Flatcontainer(relative) => Ok(vec![Url::parse(&format!(
+                "{}/{relative}",
+                resources.flatcontainer_base
+            ))?]),
+            Self::Registration(relative) => resources.registration_urls(relative),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flatcontainer_relative(&self) -> Option<&str> {
+        match self {
+            Self::Flatcontainer(relative) => Some(relative.as_str()),
+            Self::Registration(_) => None,
+        }
+    }
+}
 
 /// How long upstream publish times are reused before being fetched again.
 const PUBLISH_TIMES_TTL: Duration = Duration::from_secs(600);
@@ -281,21 +312,21 @@ impl NugetProxy {
     /// Loads a JSON document from cache or upstream. `Err(response)` carries
     /// a ready error response (not found, upstream failure).
     ///
-    /// `upstream_urls` are tried in order; a later one is only used when the
-    /// earlier ones answer `404`.
+    /// Storage is checked before calling `discover_resources()`, so cached
+    /// documents remain readable while the upstream is unavailable.
     async fn load_json(
         &self,
-        upstream_urls: Vec<Url>,
+        target: UpstreamTarget,
         cache_path: &StoragePath,
         local_base: &str,
         rewrite_registration: bool,
     ) -> Result<Result<Value, RepoResponse>, NugetError> {
-        if let Some(bytes) =
-            super::utils::read_storage_bytes(&self.storage(), self.id(), cache_path).await?
-        {
-            return Ok(Ok(serde_json::from_slice(&bytes)?));
+        if let Some(value) = read_cached_json(&self.storage(), self.id(), cache_path).await? {
+            return Ok(Ok(value));
         }
 
+        let resources = self.discover_resources().await?;
+        let upstream_urls = target.resolve(&resources)?;
         let mut found = None;
         for upstream_url in upstream_urls {
             let response = self.upstream_get(upstream_url.clone()).await?;
@@ -323,7 +354,6 @@ impl NugetProxy {
         let bytes = response.bytes().await?;
         let mut value: Value = serde_json::from_slice(&release_age::decode_body(&bytes)?)?;
         if rewrite_registration {
-            let resources = self.discover_resources().await?;
             for registration_base in std::iter::once(&resources.registration_base)
                 .chain(&resources.legacy_registration_base)
             {
@@ -344,7 +374,7 @@ impl NugetProxy {
     /// `filter` returns `false` when the whole document must be hidden.
     async fn fetch_json(
         &self,
-        upstream_urls: Vec<Url>,
+        target: UpstreamTarget,
         cache_path: &StoragePath,
         method: http::Method,
         local_base: &str,
@@ -352,7 +382,7 @@ impl NugetProxy {
         filter: impl FnOnce(&mut Value) -> bool,
     ) -> Result<RepoResponse, NugetError> {
         let mut value = match self
-            .load_json(upstream_urls, cache_path, local_base, rewrite_registration)
+            .load_json(target, cache_path, local_base, rewrite_registration)
             .await?
         {
             Ok(value) => value,
@@ -369,32 +399,25 @@ impl NugetProxy {
     async fn fetch_registration(
         &self,
         package_id: &str,
-        upstream_urls: Vec<Url>,
+        target: UpstreamTarget,
         cache_path: &StoragePath,
         method: http::Method,
         local_base: &str,
     ) -> Result<RepoResponse, NugetError> {
         let times = self.policy_and_times(package_id).await?;
         let is_page = cache_path.to_string().contains("/page/");
-        self.fetch_json(
-            upstream_urls,
-            cache_path,
-            method,
-            local_base,
-            true,
-            |value| {
-                let Some((policy, times)) = times else {
-                    return true;
-                };
-                let removed = release_age::filter_registration(value, &times, &policy, Utc::now());
-                debug!(
-                    package = package_id,
-                    removed, "Applied NuGet minimum release age"
-                );
-                // A page with no eligible version left is not served at all.
-                !(is_page && release_age::registration_is_empty(value))
-            },
-        )
+        self.fetch_json(target, cache_path, method, local_base, true, |value| {
+            let Some((policy, times)) = times else {
+                return true;
+            };
+            let removed = release_age::filter_registration(value, &times, &policy, Utc::now());
+            debug!(
+                package = package_id,
+                removed, "Applied NuGet minimum release age"
+            );
+            // A page with no eligible version left is not served at all.
+            !(is_page && release_age::registration_is_empty(value))
+        })
         .await
     }
 
@@ -421,27 +444,26 @@ impl NugetProxy {
 
     /// Upstream publish times for `package_id`, cached for [`PUBLISH_TIMES_TTL`].
     ///
-    /// The policy fails closed: when the times cannot be established the
-    /// request is refused with `502` and a message that says why, instead of
-    /// serving unverified versions or an opaque internal error.
+    /// When the upstream cannot be reached, cached registration JSON in storage
+    /// is checked as a fallback so already-cached packages can still be verified
+    /// offline. The policy stays fail-closed: when no publish time can be
+    /// established, the request is refused with `502`.
     async fn publish_times(
         &self,
         package_id: &str,
         policy: &ReleaseAgePolicy,
     ) -> Result<Arc<PublishTimes>, NugetError> {
         let key = package_id.to_ascii_lowercase();
-        if let Some(times) = self.0.publish_times.get(&key).await {
-            return Ok(times);
-        }
-        let times = match self.fetch_publish_times(&key, policy).await {
-            Ok(times) => Arc::new(times),
-            Err(error) => {
-                warn!(package = %key, %error, "Could not establish NuGet publish times");
-                return Err(NugetError::Upstream(RELEASE_AGE_UNVERIFIED.to_owned()));
-            }
-        };
-        self.0.publish_times.insert(key, times.clone()).await;
-        Ok(times)
+        resolve_publish_times_with_fallback(
+            &self.storage(),
+            self.id(),
+            &key,
+            policy,
+            &self.0.publish_times,
+            &self.0.catalog_created,
+            || self.fetch_publish_times(&key, policy),
+        )
+        .await
     }
 
     async fn fetch_publish_times(
@@ -588,12 +610,25 @@ impl NugetProxy {
 
     async fn fetch_binary(
         &self,
-        upstream_url: Url,
+        upstream_relative: &str,
         cache_path: &StoragePath,
     ) -> Result<RepoResponse, NugetError> {
         if self.storage().file_exists(self.id(), cache_path).await? {
             if let Some(bytes) = read_storage_bytes(&self.storage(), self.id(), cache_path).await? {
-                self.index_cached_package(cache_path, bytes.into(), Some(&upstream_url))
+                let cached_upstream =
+                    self.0
+                        .resources
+                        .read()
+                        .await
+                        .as_ref()
+                        .and_then(|resources| {
+                            Url::parse(&format!(
+                                "{}/{upstream_relative}",
+                                resources.flatcontainer_base
+                            ))
+                            .ok()
+                        });
+                self.index_cached_package(cache_path, bytes.into(), cached_upstream.as_ref())
                     .await;
             }
             return Ok(self
@@ -602,6 +637,11 @@ impl NugetProxy {
                 .await?
                 .into());
         }
+        let resources = self.discover_resources().await?;
+        let upstream_url = Url::parse(&format!(
+            "{}/{upstream_relative}",
+            resources.flatcontainer_base
+        ))?;
         let response = self.upstream_get(upstream_url.clone()).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(RepoResponse::basic_text_response(
@@ -660,18 +700,20 @@ impl NugetProxy {
 
     async fn fetch_nuspec(
         &self,
-        upstream_url: Url,
+        upstream_relative: &str,
         cache_path: &StoragePath,
         method: http::Method,
     ) -> Result<RepoResponse, NugetError> {
-        if let Some(bytes) =
-            super::utils::read_storage_bytes(&self.storage(), self.id(), cache_path).await?
+        if let Some(response) =
+            read_cached_nuspec(&self.storage(), self.id(), cache_path, &method).await?
         {
-            let xml = String::from_utf8(bytes)?;
-            return Ok(RepoResponse::Other(super::utils::xml_response(
-                &method, xml,
-            )));
+            return Ok(response);
         }
+        let resources = self.discover_resources().await?;
+        let upstream_url = Url::parse(&format!(
+            "{}/{upstream_relative}",
+            resources.flatcontainer_base
+        ))?;
         let response = self.upstream_get(upstream_url.clone()).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(RepoResponse::basic_text_response(
@@ -721,20 +763,16 @@ impl NugetProxy {
         }
 
         let parts: Vec<_> = path.split('/').collect();
-        let resources = self.discover_resources().await?;
         if parts.len() >= 4
             && parts[0] == "v3"
             && parts[1] == "flatcontainer"
             && parts[3] == "index.json"
         {
-            let upstream = Url::parse(&format!(
-                "{}/{}/index.json",
-                resources.flatcontainer_base, parts[2]
-            ))?;
+            let target = UpstreamTarget::Flatcontainer(format!("{}/index.json", parts[2]));
             let times = self.policy_and_times(parts[2]).await?;
             return self
                 .fetch_json(
-                    vec![upstream],
+                    target,
                     &cache_path,
                     method.clone(),
                     &local_base,
@@ -765,11 +803,8 @@ impl NugetProxy {
             if let Some(blocked) = self.check_version_age(parts[2], parts[3]).await? {
                 return Ok(blocked);
             }
-            let upstream = Url::parse(&format!(
-                "{}/{}/{}/{}",
-                resources.flatcontainer_base, parts[2], parts[3], parts[4]
-            ))?;
-            return self.fetch_binary(upstream, &cache_path).await;
+            let relative = format!("{}/{}/{}", parts[2], parts[3], parts[4]);
+            return self.fetch_binary(&relative, &cache_path).await;
         }
         if parts.len() == 5
             && parts[0] == "v3"
@@ -779,12 +814,9 @@ impl NugetProxy {
             if let Some(blocked) = self.check_version_age(parts[2], parts[3]).await? {
                 return Ok(blocked);
             }
-            let upstream = Url::parse(&format!(
-                "{}/{}/{}/{}",
-                resources.flatcontainer_base, parts[2], parts[3], parts[4]
-            ))?;
+            let relative = format!("{}/{}/{}", parts[2], parts[3], parts[4]);
             return self
-                .fetch_nuspec(upstream, &cache_path, method.clone())
+                .fetch_nuspec(&relative, &cache_path, method.clone())
                 .await;
         }
         if parts.len() == 4
@@ -792,9 +824,9 @@ impl NugetProxy {
             && parts[1] == "registration"
             && parts[3] == "index.json"
         {
-            let upstream = resources.registration_urls(&format!("{}/index.json", parts[2]))?;
+            let target = UpstreamTarget::Registration(format!("{}/index.json", parts[2]));
             return self
-                .fetch_registration(parts[2], upstream, &cache_path, method, &local_base)
+                .fetch_registration(parts[2], target, &cache_path, method, &local_base)
                 .await;
         }
         // Pages of packages with many versions are not inlined in the index:
@@ -805,10 +837,12 @@ impl NugetProxy {
             && parts[3] == "page"
             && parts[5].ends_with(".json")
         {
-            let upstream = resources
-                .registration_urls(&format!("{}/page/{}/{}", parts[2], parts[4], parts[5]))?;
+            let target = UpstreamTarget::Registration(format!(
+                "{}/page/{}/{}",
+                parts[2], parts[4], parts[5]
+            ));
             return self
-                .fetch_registration(parts[2], upstream, &cache_path, method, &local_base)
+                .fetch_registration(parts[2], target, &cache_path, method, &local_base)
                 .await;
         }
         if parts.len() == 4
@@ -820,9 +854,9 @@ impl NugetProxy {
             if let Some(blocked) = self.check_version_age(parts[2], version).await? {
                 return Ok(blocked);
             }
-            let upstream = resources.registration_urls(&format!("{}/{}", parts[2], parts[3]))?;
+            let target = UpstreamTarget::Registration(format!("{}/{}", parts[2], parts[3]));
             return self
-                .fetch_json(upstream, &cache_path, method, &local_base, true, |_| true)
+                .fetch_json(target, &cache_path, method, &local_base, true, |_| true)
                 .await;
         }
 
@@ -835,8 +869,180 @@ impl NugetProxy {
     }
 }
 
+/// Reads a cached JSON document from storage without touching upstream.
+pub(super) async fn read_cached_json(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    cache_path: &StoragePath,
+) -> Result<Option<Value>, NugetError> {
+    let Some(bytes) = read_storage_bytes(storage, repository_id, cache_path).await? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// Reads a cached `.nuspec` XML document from storage without touching upstream.
+pub(super) async fn read_cached_nuspec(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    cache_path: &StoragePath,
+    method: &http::Method,
+) -> Result<Option<RepoResponse>, NugetError> {
+    let Some(bytes) = read_storage_bytes(storage, repository_id, cache_path).await? else {
+        return Ok(None);
+    };
+    let xml = String::from_utf8(bytes)?;
+    Ok(Some(RepoResponse::Other(super::utils::xml_response(
+        method, xml,
+    ))))
+}
+
+/// Lists cached `.json` files under `root` in storage.
+async fn list_cached_json_files(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    root: &StoragePath,
+) -> Result<Vec<StoragePath>, NugetError> {
+    let mut stack = vec![root.clone()];
+    let mut found = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Some(nr_storage::StorageFile::Directory { files, .. }) =
+            storage.open_file(repository_id, &dir).await?
+        else {
+            continue;
+        };
+        for entry in files {
+            let child = dir.clone().push(&entry.name);
+            match entry.file_type {
+                nr_storage::FileType::Directory(_) => stack.push(child),
+                nr_storage::FileType::File(_) if entry.name.ends_with(".json") => {
+                    found.push(child);
+                }
+                nr_storage::FileType::File(_) => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Extracts publish times from cached registration JSON files under
+/// `v3/registration/{lower_id}` without making any upstream requests.
+/// Returns `None` when no usable publish time is available locally.
+pub(super) async fn collect_cached_publish_times(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    lower_id: &str,
+    policy: &ReleaseAgePolicy,
+    catalog_created: &moka::future::Cache<String, String>,
+) -> Result<Option<PublishTimes>, NugetError> {
+    let root = StoragePath::from(format!("v3/registration/{lower_id}"));
+    let json_paths = list_cached_json_files(storage, repository_id, &root).await?;
+    let mut times = PublishTimes::new();
+    let mut unlisted = Vec::new();
+    for path in json_paths {
+        let Some(bytes) = read_storage_bytes(storage, repository_id, &path).await? else {
+            continue;
+        };
+        let decoded = match release_age::decode_body(&bytes) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                warn!(path = %path, %error, "Failed to decode cached NuGet registration JSON");
+                continue;
+            }
+        };
+        let document: Value = match serde_json::from_slice(&decoded) {
+            Ok(document) => document,
+            Err(error) => {
+                warn!(path = %path, %error, "Failed to parse cached NuGet registration JSON");
+                continue;
+            }
+        };
+        release_age::collect_publish_times(&document, &mut times, &mut unlisted);
+    }
+    resolve_unlisted_cached(&mut times, unlisted, policy, catalog_created).await;
+    Ok((!times.is_empty()).then_some(times))
+}
+
+/// Resolves unlisted versions using only locally available timestamps: the
+/// catalog commit-time bound and already-cached catalog leaf `created` times.
+async fn resolve_unlisted_cached(
+    times: &mut PublishTimes,
+    unlisted: Vec<UnlistedVersion>,
+    policy: &ReleaseAgePolicy,
+    catalog_created: &moka::future::Cache<String, String>,
+) {
+    let now = Utc::now();
+    for entry in unlisted {
+        if let Some(not_after) = entry
+            .not_after
+            .filter(|not_after| policy.allows_timestamp(Some(not_after), now))
+        {
+            times.insert(entry.version, not_after);
+            continue;
+        }
+        if let Some(catalog_entry) = entry.catalog_entry
+            && let Some(created) = catalog_created.get(&catalog_entry).await
+        {
+            times.insert(entry.version, created);
+        }
+    }
+}
+
+/// Looks up publish times in memory, refreshes them upstream, and falls back to
+/// cached registration JSON on upstream failure without poisoning the TTL cache.
+pub(super) async fn resolve_publish_times_with_fallback<F, Fut>(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    lower_id: &str,
+    policy: &ReleaseAgePolicy,
+    cache: &moka::future::Cache<String, Arc<PublishTimes>>,
+    catalog_created: &moka::future::Cache<String, String>,
+    fetch: F,
+) -> Result<Arc<PublishTimes>, NugetError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<PublishTimes, NugetError>>,
+{
+    if let Some(times) = cache.get(lower_id).await {
+        return Ok(times);
+    }
+    match fetch().await {
+        Ok(times) => {
+            let times = Arc::new(times);
+            cache.insert(lower_id.to_owned(), times.clone()).await;
+            Ok(times)
+        }
+        Err(error) => {
+            warn!(package = %lower_id, %error, "Could not establish NuGet publish times");
+            match collect_cached_publish_times(
+                storage,
+                repository_id,
+                lower_id,
+                policy,
+                catalog_created,
+            )
+            .await
+            {
+                Ok(Some(times)) => {
+                    warn!(
+                        package = %lower_id,
+                        versions = times.len(),
+                        "Using cached NuGet registration publish times while upstream is unavailable"
+                    );
+                    Ok(Arc::new(times))
+                }
+                Ok(None) => Err(NugetError::Upstream(RELEASE_AGE_UNVERIFIED.to_owned())),
+                Err(cache_error) => {
+                    warn!(package = %lower_id, error = %cache_error, "Failed to read cached NuGet registration publish times");
+                    Err(NugetError::Upstream(RELEASE_AGE_UNVERIFIED.to_owned()))
+                }
+            }
+        }
+    }
+}
+
 /// Body of the `502` returned when publish times cannot be established.
-const RELEASE_AGE_UNVERIFIED: &str = "Minimum release age could not be verified: the upstream NuGet registration is unavailable. \
+pub(super) const RELEASE_AGE_UNVERIFIED: &str = "Minimum release age could not be verified: the upstream NuGet registration is unavailable. \
      The request was refused rather than served unverified; try again later.";
 
 fn blocked_response() -> RepoResponse {

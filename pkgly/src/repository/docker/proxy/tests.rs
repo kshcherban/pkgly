@@ -1088,3 +1088,326 @@ fn temp_reservations_track_units_and_fail_fast_when_exhausted() {
         "unexpected error: {error}"
     );
 }
+
+#[tokio::test]
+async fn tag_revalidation_serves_cached_manifest_when_upstream_unreachable() -> anyhow::Result<()> {
+    let manifest_body = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":2,"digest":"sha256:aaaa"},"layers":[]}"#;
+    let (upstream_url, _state, server) =
+        start_revalidating_upstream_server(manifest_body.to_vec()).await?;
+
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let upstream = ProxyUpstream::new(&DockerProxyConfig {
+        upstream_url,
+        upstream_auth: None,
+        revalidation_ttl_seconds: 0,
+        skip_tag_revalidation: false,
+    })?;
+
+    let initial = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+    let expected_digest = initial.digest.clone();
+
+    // Stop upstream so revalidation encounters a connection refused error.
+    server.abort();
+    let _ = server.await;
+
+    let cached = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+
+    assert_eq!(cached.digest, expected_digest);
+    let bytes = reader_bytes(cached.reader, cached.length).await?;
+    assert_eq!(bytes, manifest_body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_revalidation_serves_cached_manifest_when_auth_fails() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Bind and immediately drop a listener to get a reliably unreachable auth realm port.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = dead_listener.local_addr()?;
+    drop(dead_listener);
+
+    let manifest_body = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":2,"digest":"sha256:cccc"},"layers":[]}"#;
+    let manifest_digest = format!("sha256:{:x}", sha2::Sha256::digest(manifest_body));
+    let require_auth = Arc::new(AtomicBool::new(false));
+    let challenge = format!(
+        "Bearer realm=\"http://{dead_addr}/token\",service=\"registry.test\",scope=\"repository:library/test:pull\""
+    );
+
+    let app = Router::new().route(
+        "/v2/library/test/manifests/latest",
+        get({
+            let require_auth = require_auth.clone();
+            let digest = manifest_digest.clone();
+            let challenge = challenge.clone();
+            move || {
+                let require_auth = require_auth.clone();
+                let digest = digest.clone();
+                let challenge = challenge.clone();
+                async move {
+                    if require_auth.load(Ordering::SeqCst) {
+                        ResponseBuilder::unauthorized()
+                            .header("WWW-Authenticate", challenge)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(b"{}" as &[u8])
+                    } else {
+                        ResponseBuilder::ok()
+                            .header("Docker-Content-Digest", digest)
+                            .header(
+                                CONTENT_TYPE,
+                                "application/vnd.docker.distribution.manifest.v2+json",
+                            )
+                            .header(CONTENT_LENGTH, manifest_body.len().to_string())
+                            .body(manifest_body as &[u8])
+                    }
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let upstream = ProxyUpstream::new(&DockerProxyConfig {
+        upstream_url: format!("http://{addr}"),
+        upstream_auth: None,
+        revalidation_ttl_seconds: 0,
+        skip_tag_revalidation: false,
+    })?;
+
+    let initial = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+    assert_eq!(initial.digest, manifest_digest);
+
+    require_auth.store(true, Ordering::SeqCst);
+
+    let cached = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+
+    assert_eq!(cached.digest, manifest_digest);
+    let bytes = reader_bytes(cached.reader, cached.length).await?;
+    assert_eq!(bytes, manifest_body);
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_revalidation_serves_cached_manifest_when_refresh_download_fails() -> anyhow::Result<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let manifest_v1 = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":2,"digest":"sha256:dddd"},"layers":[]}"#;
+    let v1_digest = format!("sha256:{:x}", sha2::Sha256::digest(manifest_v1));
+    let moved_digest = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new().route(
+        "/v2/library/test/manifests/latest",
+        get({
+            let calls = calls.clone();
+            let v1_digest = v1_digest.clone();
+            move || {
+                let calls = calls.clone();
+                let v1_digest = v1_digest.clone();
+                async move {
+                    let call_num = calls.fetch_add(1, Ordering::SeqCst);
+                    match call_num {
+                        0 => ResponseBuilder::ok()
+                            .header("Docker-Content-Digest", v1_digest)
+                            .header(
+                                CONTENT_TYPE,
+                                "application/vnd.docker.distribution.manifest.v2+json",
+                            )
+                            .header(CONTENT_LENGTH, manifest_v1.len().to_string())
+                            .body(AxumBody::from(manifest_v1.as_slice())),
+                        // Revalidation sees a moved digest, triggering download_manifest_from_upstream.
+                        1 => ResponseBuilder::ok()
+                            .header("Docker-Content-Digest", moved_digest)
+                            .header(
+                                CONTENT_TYPE,
+                                "application/vnd.docker.distribution.manifest.v2+json",
+                            )
+                            .body(AxumBody::empty()),
+                        // Refresh download fails mid-transfer (digest mismatch against header).
+                        _ => ResponseBuilder::ok()
+                            .header("Docker-Content-Digest", moved_digest)
+                            .header(
+                                CONTENT_TYPE,
+                                "application/vnd.docker.distribution.manifest.v2+json",
+                            )
+                            .body(AxumBody::from(b"corrupted-partial".as_slice())),
+                    }
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+    let upstream = ProxyUpstream::new(&DockerProxyConfig {
+        upstream_url: format!("http://{addr}"),
+        upstream_auth: None,
+        revalidation_ttl_seconds: 0,
+        skip_tag_revalidation: false,
+    })?;
+
+    let initial = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+    assert_eq!(initial.digest, v1_digest);
+
+    let cached = fetch_and_cache_manifest(
+        &upstream,
+        &storage,
+        repo_id,
+        "library/test",
+        "latest",
+        Some(MODERN_UPSTREAM_ACCEPT),
+        None,
+    )
+    .await?;
+
+    assert_eq!(cached.digest, v1_digest);
+    let bytes = reader_bytes(cached.reader, cached.length).await?;
+    assert_eq!(bytes, manifest_v1);
+    assert!(calls.load(Ordering::SeqCst) >= 3);
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_and_tags_fall_back_to_cached_entries_when_upstream_unavailable()
+-> anyhow::Result<()> {
+    let manifest_body = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":2,"digest":"sha256:1111"},"layers":[]}"#;
+    let manifest_digest = format!("sha256:{:x}", sha2::Sha256::digest(manifest_body));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = listener.local_addr()?;
+    drop(listener);
+
+    let upstream = ProxyUpstream::new(&DockerProxyConfig {
+        upstream_url: format!("http://{dead_addr}"),
+        upstream_auth: None,
+        revalidation_ttl_seconds: 0,
+        skip_tag_revalidation: false,
+    })?;
+    let storage = test_storage().await;
+    let repo_id = Uuid::new_v4();
+
+    // Empty cache should still propagate the upstream error.
+    assert!(
+        proxy_catalog_or_cached(&upstream, &storage, repo_id, None, None)
+            .await
+            .is_err()
+    );
+
+    // Seed cached tags, digest manifest, and tagmeta sidecar.
+    for path in [
+        "v2/library/alpine/manifests/latest".to_string(),
+        "v2/library/alpine/manifests/3.20".to_string(),
+        format!("v2/library/alpine/manifests/{manifest_digest}"),
+        "v2/myorg/app/manifests/v1".to_string(),
+    ] {
+        storage
+            .save_file(
+                repo_id,
+                FileContent::Bytes(manifest_body.as_slice().into()),
+                &StoragePath::from(path),
+            )
+            .await?;
+    }
+    save_manifest_meta(
+        &storage,
+        repo_id,
+        &StoragePath::from("v2/library/alpine/manifests/latest"),
+        &manifest_digest,
+    )
+    .await?;
+
+    let catalog_resp = proxy_catalog_or_cached(&upstream, &storage, repo_id, None, None)
+        .await?
+        .into_response_default();
+    assert_eq!(catalog_resp.status(), StatusCode::OK);
+    let catalog_bytes = axum::body::to_bytes(catalog_resp.into_body(), 4096).await?;
+    let catalog_json: serde_json::Value = serde_json::from_slice(&catalog_bytes)?;
+    assert_eq!(
+        catalog_json,
+        serde_json::json!({ "repositories": ["library/alpine", "myorg/app"] })
+    );
+
+    let tags_resp =
+        proxy_tags_or_cached(&upstream, &storage, repo_id, "library/alpine", None, None)
+            .await?
+            .into_response_default();
+    assert_eq!(tags_resp.status(), StatusCode::OK);
+    let tags_bytes = axum::body::to_bytes(tags_resp.into_body(), 4096).await?;
+    let tags_json: serde_json::Value = serde_json::from_slice(&tags_bytes)?;
+    assert_eq!(
+        tags_json,
+        serde_json::json!({ "name": "library/alpine", "tags": ["3.20", "latest"] })
+    );
+
+    // Uncached repository should still propagate the upstream error.
+    assert!(
+        proxy_tags_or_cached(&upstream, &storage, repo_id, "library/uncached", None, None)
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
