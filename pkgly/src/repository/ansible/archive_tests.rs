@@ -198,24 +198,6 @@ fn requires_exact_root_collection_metadata_and_unique_entries() {
         validate_collection_archive(write_temp(&duplicate_exact_files).path()),
         Err(ArchiveError::InvalidMetadata(_))
     ));
-    let mixed_wrapped_manifest = raw_tar_bytes(&[
-        ("MANIFEST.json", &manifest),
-        ("FILES.json", &files_json),
-        ("wrapped/MANIFEST.json", &manifest),
-    ]);
-    assert!(matches!(
-        validate_collection_archive(write_temp(&mixed_wrapped_manifest).path()),
-        Err(ArchiveError::InvalidMetadata(_))
-    ));
-    let mixed_wrapped_files = raw_tar_bytes(&[
-        ("MANIFEST.json", &manifest),
-        ("FILES.json", &files_json),
-        ("wrapped/FILES.json", &files_json),
-    ]);
-    assert!(matches!(
-        validate_collection_archive(write_temp(&mixed_wrapped_files).path()),
-        Err(ArchiveError::InvalidMetadata(_))
-    ));
     let missing_files = tar_bytes(|builder| {
         append(builder, "MANIFEST.json", &manifest);
     });
@@ -245,6 +227,34 @@ fn requires_exact_root_collection_metadata_and_unique_entries() {
         validate_collection_archive(write_temp(&files_without_array).path()),
         Err(ArchiveError::InvalidMetadata(_))
     ));
+}
+
+#[test]
+fn allows_nested_manifest_and_files_json_when_root_metadata_exists() {
+    let manifest = collection_manifest("community", "general", "14.1.0");
+    let files_json = collection_files_json();
+    let fixture_manifest = collection_manifest("testns", "testcoll", "0.0.1");
+    let bytes = tar_bytes(|builder| {
+        append(builder, "MANIFEST.json", &manifest);
+        append(builder, "FILES.json", &files_json);
+        append(
+            builder,
+            "tests/integration/targets/lookup_collection_version/collections/ansible_collections/testns/testcoll/FILES.json",
+            b"{\"format\":1,\"files\":[]}",
+        );
+        append(
+            builder,
+            "tests/integration/targets/lookup_collection_version/collections/ansible_collections/testns/testcoll/MANIFEST.json",
+            &fixture_manifest,
+        );
+    });
+    let file = write_temp(&bytes);
+    let parsed = validate_collection_archive(file.path())
+        .expect("nested test fixture MANIFEST.json and FILES.json must be allowed");
+    assert_eq!(parsed.namespace, "community");
+    assert_eq!(parsed.name, "general");
+    assert_eq!(parsed.version.to_string(), "14.1.0");
+    assert_eq!(parsed.filename, "community-general-14.1.0.tar.gz");
 }
 
 #[test]

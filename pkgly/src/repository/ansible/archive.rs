@@ -333,17 +333,12 @@ pub fn validate_collection_archive(path: &Path) -> Result<ParsedCollectionArchiv
     let mut manifest_entries = 0usize;
     let mut files_entries = 0usize;
     iter_archive(path, |raw_path, components, entry| {
-        let is_metadata_name = components
-            .last()
-            .is_some_and(|name| name == "MANIFEST.json" || name == "FILES.json");
-        if !is_metadata_name {
+        if components.len() != 1 {
             return Ok(());
         }
-        let root_name = components[components.len() - 1].as_str();
-        if components.len() != 1 {
-            return Err(ArchiveError::InvalidMetadata(format!(
-                "collection archive {root_name} must be at the archive root"
-            )));
+        let root_name = components[0].as_str();
+        if !matches!(root_name, "MANIFEST.json" | "FILES.json") {
+            return Ok(());
         }
         let counter = if root_name == "MANIFEST.json" {
             &mut manifest_entries

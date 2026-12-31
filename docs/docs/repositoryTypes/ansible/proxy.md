@@ -35,6 +35,7 @@ A configured route may point at another Pkgly hosted Ansible repository such as 
 ## Caching and safety
 
 - Pkgly caches metadata for `metadata_cache_ttl` seconds under `ansible-proxy-cache/metadata/`. The cache key includes the route, path, and supported query parameters. Fresh and stale entries retain the supplying route and the final metadata URL.
+- When upstream routes are unavailable, Pkgly serves stale cached metadata if present and falls back to the local proxy catalog for already-cached roles and collections so cached packages remain installable offline even after metadata cache expiration or eviction.
 - Relative artifact URLs resolve against the supplying route's directory, or against the final metadata URL after a redirect. For directory resolution, `/route-two/api` and `/route-two/api/` are equivalent.
 - Role searches try later routes when a result set is empty. The matching route supplies the role ID and every version page. Pkgly replaces upstream role IDs with local IDs and removes GitHub fallback fields. Collection and role pagination links are root-relative and preserve the local repository path and query filters.
 - Pkgly verifies each collection archive against the upstream SHA-256 and validates its tar.gz contents before indexing it. It stages archives in hidden storage and moves them atomically under the database project lock.

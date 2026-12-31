@@ -28,7 +28,7 @@ Hosted repositories can optionally allow replacing an existing version:
 }
 ```
 
-Proxy repositories use Galaxy API base URLs. If `routes` is omitted, the default is `https://galaxy.ansible.com/api/`. An explicit empty `routes` array is rejected.
+Proxy repositories use Galaxy API base URLs. If `routes` is omitted, the default is `https://galaxy.ansible.com/api`. An explicit empty `routes` array is rejected.
 
 ```json
 {

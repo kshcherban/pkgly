@@ -30,10 +30,10 @@ use super::{
         validate_role_archive_async,
     },
     catalog,
-    configs::{AnsibleProxyConfig, AnsibleRepositoryConfigType},
+    configs::{AnsibleProxyConfig, AnsibleProxyRoute, AnsibleRepositoryConfigType},
     paths::{
-        AnsiblePathError, AnsibleRequest, CollectionVersionQuery, RoleSearchQuery,
-        RoleVersionQuery, parse_ansible_request,
+        AnsibleRequest, CollectionVersionQuery, RoleSearchQuery, RoleVersionQuery,
+        parse_ansible_request,
     },
     responses,
     types::{
@@ -79,6 +79,36 @@ impl MetadataSource {
             AnsibleProxy::route_directory_base(&self.route_base).join(download_url)
         }
     }
+}
+
+struct RouteCacheEntry {
+    bytes: Vec<u8>,
+    source: MetadataSource,
+    fresh: bool,
+}
+
+enum RouteMetadataOutcome {
+    Hit(Vec<u8>, MetadataSource),
+    NotFound,
+    Transient {
+        error: AnsibleRepositoryError,
+        stale: Option<(Vec<u8>, MetadataSource)>,
+    },
+}
+
+enum RoleSearchRouteOutcome {
+    NonEmpty(Value, Url),
+    Empty(Value, Url),
+    NotFound,
+    Transient {
+        error: AnsibleRepositoryError,
+        stale_non_empty: Option<(Value, Url)>,
+    },
+}
+
+enum ExistingProxyArtifact {
+    MissingOrRepairable,
+    ValidHit,
 }
 
 pub struct AnsibleProxyInner {
@@ -182,13 +212,6 @@ impl AnsibleProxy {
             auth_config,
         )
         .await?)
-    }
-
-    fn map_path_error(error: AnsiblePathError) -> AnsibleRepositoryError {
-        match error {
-            AnsiblePathError::NotFound(message) => AnsibleRepositoryError::NotFound(message),
-            other => AnsibleRepositoryError::InvalidRequest(other.to_string()),
-        }
     }
 
     fn join_upstream(base: &Url, path: &str, query: &str) -> Result<Url, AnsibleRepositoryError> {
@@ -341,6 +364,73 @@ impl AnsibleProxy {
         Ok((status, bytes, effective))
     }
 
+    async fn read_route_metadata_cache(
+        &self,
+        base: &Url,
+        request_url: &Url,
+        cache_key: &str,
+        ttl: u64,
+    ) -> Option<RouteCacheEntry> {
+        let cached = self.read_cache(cache_key, ttl).await?;
+        let source = MetadataSource {
+            route_base: base.clone(),
+            request_url: request_url.clone(),
+            effective_url: cached.effective_url.unwrap_or_else(|| request_url.clone()),
+        };
+        Some(RouteCacheEntry {
+            bytes: cached.bytes,
+            source,
+            fresh: cached.fresh,
+        })
+    }
+
+    async fn fetch_metadata_from_route(
+        &self,
+        route: &AnsibleProxyRoute,
+        path: &str,
+        query: &str,
+        ttl: u64,
+    ) -> Result<RouteMetadataOutcome, AnsibleRepositoryError> {
+        let base = Url::parse(route.url.as_str()).map_err(|err| {
+            AnsibleRepositoryError::BadGateway(format!("invalid upstream base URL: {err}"))
+        })?;
+        let request_url = Self::join_upstream(&base, path, query)?;
+        let scope = UrlScope::origin_of(&base);
+        let cache_key = Self::metadata_cache_key(&base, path, query);
+        let route_stale = match self
+            .read_route_metadata_cache(&base, &request_url, &cache_key, ttl)
+            .await
+        {
+            Some(entry) if entry.fresh => {
+                return Ok(RouteMetadataOutcome::Hit(entry.bytes, entry.source));
+            }
+            Some(entry) => Some((entry.bytes, entry.source)),
+            None => None,
+        };
+        match self.fetch_url_bytes(request_url.clone(), &scope).await {
+            Ok((status, bytes, effective_url)) if status.is_success() => {
+                self.write_cache(&cache_key, &bytes, &effective_url).await;
+                Ok(RouteMetadataOutcome::Hit(
+                    bytes,
+                    MetadataSource {
+                        route_base: base,
+                        request_url,
+                        effective_url,
+                    },
+                ))
+            }
+            Ok((StatusCode::NOT_FOUND, _, _)) => Ok(RouteMetadataOutcome::NotFound),
+            Ok((status, _, _)) => Ok(RouteMetadataOutcome::Transient {
+                error: status_error(status),
+                stale: route_stale,
+            }),
+            Err(error) => Ok(RouteMetadataOutcome::Transient {
+                error,
+                stale: route_stale,
+            }),
+        }
+    }
+
     async fn fetch_cached_metadata_with_base(
         &self,
         path: &str,
@@ -348,61 +438,35 @@ impl AnsibleProxy {
     ) -> Result<(Vec<u8>, MetadataSource), AnsibleRepositoryError> {
         let config = self.config_snapshot();
         let ttl = config.metadata_cache_ttl_secs();
-        let mut last_error: Option<AnsibleRepositoryError> = None;
-        let mut stale: Option<(Vec<u8>, MetadataSource)> = None;
+        let mut transient_error: Option<AnsibleRepositoryError> = None;
+        let mut not_found_error: Option<AnsibleRepositoryError> = None;
+        let mut stale_on_transient: Option<(Vec<u8>, MetadataSource)> = None;
         for route in &config.routes {
-            let base = Url::parse(route.url.as_str()).map_err(|err| {
-                AnsibleRepositoryError::BadGateway(format!("invalid upstream base URL: {err}"))
-            })?;
-            let request_url = Self::join_upstream(&base, path, query)?;
-            let scope = UrlScope::origin_of(&base);
-            let cache_key = Self::metadata_cache_key(&base, path, query);
-            let cached = self.read_cache(&cache_key, ttl).await;
-            if let Some(cached) = &cached {
-                let source = MetadataSource {
-                    route_base: base.clone(),
-                    request_url: request_url.clone(),
-                    effective_url: cached
-                        .effective_url
-                        .clone()
-                        .unwrap_or_else(|| request_url.clone()),
-                };
-                if cached.fresh {
-                    return Ok((cached.bytes.clone(), source));
-                }
-                stale = Some((cached.bytes.clone(), source));
-            }
-            match self.fetch_url_bytes(request_url.clone(), &scope).await {
-                Ok((status, bytes, effective_url)) if status.is_success() => {
-                    self.write_cache(&cache_key, &bytes, &effective_url).await;
-                    return Ok((
-                        bytes,
-                        MetadataSource {
-                            route_base: base,
-                            request_url,
-                            effective_url,
-                        },
-                    ));
-                }
-                Ok((StatusCode::NOT_FOUND, _, _)) => {
-                    last_error = Some(AnsibleRepositoryError::NotFound(
+            match self
+                .fetch_metadata_from_route(route, path, query, ttl)
+                .await?
+            {
+                RouteMetadataOutcome::Hit(bytes, source) => return Ok((bytes, source)),
+                RouteMetadataOutcome::NotFound => {
+                    not_found_error = Some(AnsibleRepositoryError::NotFound(
                         "upstream resource not found".to_string(),
                     ));
                 }
-                Ok((status, _, _)) => {
-                    last_error = Some(status_error(status));
-                }
-                Err(err) => {
-                    last_error = Some(err);
+                RouteMetadataOutcome::Transient { error, stale } => {
+                    if stale_on_transient.is_none() {
+                        stale_on_transient = stale;
+                    }
+                    transient_error = Some(error);
                 }
             }
         }
-        if let Some((bytes, source)) = stale
-            && !matches!(last_error, Some(AnsibleRepositoryError::NotFound(_)))
-        {
-            return Ok((bytes, source));
+        if let Some(stale) = stale_on_transient {
+            return Ok(stale);
         }
-        Err(last_error.unwrap_or_else(|| {
+        if let Some(err) = transient_error {
+            return Err(err);
+        }
+        Err(not_found_error.unwrap_or_else(|| {
             AnsibleRepositoryError::NotFound("upstream resource not found".to_string())
         }))
     }
@@ -425,78 +489,107 @@ impl AnsibleProxy {
             .map(|(value, _)| value)
     }
 
+    async fn fetch_role_search_from_route(
+        &self,
+        route: &AnsibleProxyRoute,
+        query: &str,
+        ttl: u64,
+    ) -> Result<RoleSearchRouteOutcome, AnsibleRepositoryError> {
+        let base = Url::parse(route.url.as_str()).map_err(|err| {
+            AnsibleRepositoryError::BadGateway(format!("invalid upstream base URL: {err}"))
+        })?;
+        let url = Self::join_upstream(&base, "v1/roles", query)?;
+        let scope = UrlScope::origin_of(&base);
+        let cache_key = Self::metadata_cache_key(&base, "v1/roles", query);
+        let route_stale = if let Some(cached) = self.read_cache(&cache_key, ttl).await
+            && let Ok(value) = serde_json::from_slice::<Value>(&cached.bytes)
+        {
+            if cached.fresh {
+                return if role_search_has_results(&value) {
+                    Ok(RoleSearchRouteOutcome::NonEmpty(value, base))
+                } else {
+                    Ok(RoleSearchRouteOutcome::Empty(value, base))
+                };
+            }
+            Some(value).filter(role_search_has_results)
+        } else {
+            None
+        };
+        let stale_non_empty = route_stale.map(|value| (value, base.clone()));
+        match self.fetch_url_bytes(url, &scope).await {
+            Ok((status, bytes, effective_url)) if status.is_success() => {
+                let value = match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return Ok(RoleSearchRouteOutcome::Transient {
+                            error: AnsibleRepositoryError::BadGateway(format!(
+                                "invalid upstream JSON: {err}"
+                            )),
+                            stale_non_empty,
+                        });
+                    }
+                };
+                self.write_cache(&cache_key, &bytes, &effective_url).await;
+                if role_search_has_results(&value) {
+                    Ok(RoleSearchRouteOutcome::NonEmpty(value, base))
+                } else {
+                    Ok(RoleSearchRouteOutcome::Empty(value, base))
+                }
+            }
+            Ok((StatusCode::NOT_FOUND, _, _)) => Ok(RoleSearchRouteOutcome::NotFound),
+            Ok((status, _, _)) => Ok(RoleSearchRouteOutcome::Transient {
+                error: status_error(status),
+                stale_non_empty,
+            }),
+            Err(error) => Ok(RoleSearchRouteOutcome::Transient {
+                error,
+                stale_non_empty,
+            }),
+        }
+    }
+
     async fn fetch_role_search_value(
         &self,
         query: &str,
     ) -> Result<(Value, Url), AnsibleRepositoryError> {
         let config = self.config_snapshot();
         let ttl = config.metadata_cache_ttl_secs();
-        let mut last_error: Option<AnsibleRepositoryError> = None;
-        let mut stale: Option<(Value, Url)> = None;
+        let mut transient_error: Option<AnsibleRepositoryError> = None;
+        let mut not_found_error: Option<AnsibleRepositoryError> = None;
+        let mut stale_non_empty: Option<(Value, Url)> = None;
         let mut empty_fallback: Option<(Value, Url)> = None;
         for route in &config.routes {
-            let base = Url::parse(route.url.as_str()).map_err(|err| {
-                AnsibleRepositoryError::BadGateway(format!("invalid upstream base URL: {err}"))
-            })?;
-            let url = Self::join_upstream(&base, "v1/roles", query)?;
-            let scope = UrlScope::origin_of(&base);
-            let cache_key = Self::metadata_cache_key(&base, "v1/roles", query);
-            let cached_stale = if let Some(cached) = self.read_cache(&cache_key, ttl).await
-                && let Ok(value) = serde_json::from_slice::<Value>(&cached.bytes)
-            {
-                if cached.fresh {
-                    if role_search_has_results(&value) {
-                        return Ok((value, base));
-                    }
-                    empty_fallback = Some((value, base));
-                    continue;
+            match self.fetch_role_search_from_route(route, query, ttl).await? {
+                RoleSearchRouteOutcome::NonEmpty(value, base) => return Ok((value, base)),
+                RoleSearchRouteOutcome::Empty(value, base) => {
+                    empty_fallback.get_or_insert((value, base));
                 }
-                Some(value)
-            } else {
-                None
-            };
-            match self.fetch_url_bytes(url, &scope).await {
-                Ok((status, bytes, effective_url)) if status.is_success() => {
-                    let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
-                        AnsibleRepositoryError::BadGateway(format!("invalid upstream JSON: {err}"))
-                    })?;
-                    self.write_cache(&cache_key, &bytes, &effective_url).await;
-                    if role_search_has_results(&value) {
-                        return Ok((value, base));
-                    }
-                    empty_fallback = Some((value, base));
-                }
-                Ok((StatusCode::NOT_FOUND, _, _)) => {
-                    if let Some(value) = cached_stale {
-                        stale = Some((value, base.clone()));
-                    }
-                    last_error = Some(AnsibleRepositoryError::NotFound(
+                RoleSearchRouteOutcome::NotFound => {
+                    not_found_error = Some(AnsibleRepositoryError::NotFound(
                         "upstream resource not found".to_string(),
                     ));
                 }
-                Ok((status, _, _)) => {
-                    if let Some(value) = cached_stale {
-                        stale = Some((value, base.clone()));
+                RoleSearchRouteOutcome::Transient {
+                    error,
+                    stale_non_empty: route_stale,
+                } => {
+                    if stale_non_empty.is_none() {
+                        stale_non_empty = route_stale;
                     }
-                    last_error = Some(status_error(status));
-                }
-                Err(err) => {
-                    if let Some(value) = cached_stale {
-                        stale = Some((value, base.clone()));
-                    }
-                    last_error = Some(err);
+                    transient_error = Some(error);
                 }
             }
+        }
+        if let Some(stale) = stale_non_empty {
+            return Ok(stale);
+        }
+        if let Some(err) = transient_error {
+            return Err(err);
         }
         if let Some(fallback) = empty_fallback {
             return Ok(fallback);
         }
-        if let Some(stale) = stale
-            && !matches!(last_error, Some(AnsibleRepositoryError::NotFound(_)))
-        {
-            return Ok(stale);
-        }
-        Err(last_error.unwrap_or_else(|| {
+        Err(not_found_error.unwrap_or_else(|| {
             AnsibleRepositoryError::NotFound("upstream resource not found".to_string())
         }))
     }
@@ -507,35 +600,24 @@ impl AnsibleProxy {
         path: &str,
         query: &str,
     ) -> Result<(Value, MetadataSource), AnsibleRepositoryError> {
-        let config = self.config_snapshot();
-        let ttl = config.metadata_cache_ttl_secs();
+        let ttl = self.config_snapshot().metadata_cache_ttl_secs();
         let cache_key = Self::metadata_cache_key(base, path, query);
         let request_url = Self::join_upstream(base, path, query)?;
-        let cached = self.read_cache(&cache_key, ttl).await;
-        if let Some(cached) = &cached {
-            let source = MetadataSource {
-                route_base: base.clone(),
-                request_url: request_url.clone(),
-                effective_url: cached
-                    .effective_url
-                    .clone()
-                    .unwrap_or_else(|| request_url.clone()),
-            };
-            if cached.fresh
-                && let Ok(value) = serde_json::from_slice::<Value>(&cached.bytes)
-            {
-                return Ok((value, source));
+        let stale = match self
+            .read_route_metadata_cache(base, &request_url, &cache_key, ttl)
+            .await
+        {
+            Some(entry) => {
+                let parsed = serde_json::from_slice::<Value>(&entry.bytes).ok();
+                if entry.fresh
+                    && let Some(value) = parsed
+                {
+                    return Ok((value, entry.source));
+                }
+                parsed.map(|value| (value, entry.source))
             }
-        }
-        let stale = cached.and_then(|cached| {
-            let value = serde_json::from_slice::<Value>(&cached.bytes).ok()?;
-            let source = MetadataSource {
-                route_base: base.clone(),
-                request_url: request_url.clone(),
-                effective_url: cached.effective_url.unwrap_or_else(|| request_url.clone()),
-            };
-            Some((value, source))
-        });
+            None => None,
+        };
         let scope = UrlScope::origin_of(base);
         match self.fetch_url_bytes(request_url.clone(), &scope).await {
             Ok((status, bytes, effective_url)) if status.is_success() => {
@@ -543,33 +625,18 @@ impl AnsibleProxy {
                 let value = serde_json::from_slice(&bytes).map_err(|err| {
                     AnsibleRepositoryError::BadGateway(format!("invalid upstream JSON: {err}"))
                 })?;
-                Ok((
-                    value,
-                    MetadataSource {
-                        route_base: base.clone(),
-                        request_url,
-                        effective_url,
-                    },
-                ))
+                let source = MetadataSource {
+                    route_base: base.clone(),
+                    request_url,
+                    effective_url,
+                };
+                Ok((value, source))
             }
             Ok((StatusCode::NOT_FOUND, _, _)) => Err(AnsibleRepositoryError::NotFound(
                 "upstream resource not found".to_string(),
             )),
-            Ok((status, _, _)) => {
-                let error = status_error(status);
-                if let Some(stale) = stale {
-                    Ok(stale)
-                } else {
-                    Err(error)
-                }
-            }
-            Err(err) => {
-                if let Some(stale) = stale {
-                    Ok(stale)
-                } else {
-                    Err(err)
-                }
-            }
+            Ok((status, _, _)) => stale.ok_or_else(|| status_error(status)),
+            Err(err) => stale.ok_or(err),
         }
     }
 
@@ -657,92 +724,36 @@ impl AnsibleProxy {
     ) -> Result<RepoResponse, AnsibleRepositoryError> {
         if !self
             .authorize_read(&request.authentication, &request.auth_config)
-            .await
-            .map_err(map_handler_error)?
+            .await?
         {
             return Ok(RepoResponse::unauthorized());
         }
         let base = self.base_url(&request.parts.headers);
-        let parsed =
-            parse_ansible_request(&request.path.to_string()).map_err(Self::map_path_error)?;
+        let parsed = parse_ansible_request(&request.path.to_string())?;
+        let raw_query = request.parts.uri.query();
         match parsed {
             AnsibleRequest::Discovery => Ok(responses::discovery_response(head_only)),
             AnsibleRequest::CollectionInfo { coord } => {
-                let path = format!("v3/collections/{}/{}", coord.namespace, coord.name);
-                let mut value = self.fetch_value(&path, "").await?;
-                ensure_upstream_object(&value)?;
-                rewrite_collection_info(&base, &coord, &mut value);
-                Ok(responses::json_response(&value, head_only))
+                self.handle_collection_info(&base, &coord, head_only).await
             }
             AnsibleRequest::CollectionVersions { coord } => {
-                let incoming_query = CollectionVersionQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                let query = incoming_query.canonical_query_string();
-                let path = format!("v3/collections/{}/{}/versions", coord.namespace, coord.name);
-                let mut value = self.fetch_value(&path, &query).await?;
-                ensure_upstream_object(&value)?;
-                rewrite_collection_versions(&base, &coord, &mut value);
-                Ok(responses::json_response(&value, head_only))
+                self.handle_collection_versions(&base, &coord, raw_query, head_only)
+                    .await
             }
             AnsibleRequest::CollectionVersion { coord, version } => {
-                let path = format!(
-                    "v3/collections/{}/{}/versions/{}",
-                    coord.namespace, coord.name, version
-                );
-                let mut value = self.fetch_value(&path, "").await?;
-                ensure_upstream_object(&value)?;
-                rewrite_collection_version(&base, &coord, &version, &mut value);
-                if let Ok(Some(loaded)) = catalog::find_artifact_version(
-                    &self.site().database,
-                    self.id(),
-                    AnsibleKind::Collection,
-                    &coord.namespace,
-                    &coord.name,
-                    &version,
-                )
-                .await
-                    && let AnsibleArtifactMetadata::Collection {
-                        filename,
-                        sha256,
-                        size,
-                        ..
-                    } = loaded.metadata
-                {
-                    value["artifact"] = json!({
-                        "filename": filename,
-                        "sha256": sha256,
-                        "size": size,
-                    });
-                }
-                Ok(responses::json_response(&value, head_only))
+                self.handle_collection_version(&base, &coord, &version, head_only)
+                    .await
             }
             AnsibleRequest::CollectionArtifact { coord, version } => {
                 self.serve_collection_artifact(&coord, &version, head_only)
                     .await
             }
             AnsibleRequest::RoleSearch => {
-                let incoming_query = RoleSearchQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                let query = incoming_query.canonical_query_string();
-                let (mut value, _) = self.fetch_role_search_value(&query).await?;
-                ensure_upstream_object(&value)?;
-                rewrite_role_search(&base, &mut value, &incoming_query);
-                Ok(responses::json_response(&value, head_only))
+                self.handle_role_search(&base, raw_query, head_only).await
             }
             AnsibleRequest::RoleVersions { role_id } => {
-                let incoming_query = RoleVersionQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                let coord = role_identity_from_id(&role_id).ok_or_else(|| {
-                    AnsibleRepositoryError::NotFound("Role not found".to_string())
-                })?;
-                let query = incoming_query.canonical_query_string();
-                let mut value = self
-                    .fetch_role_versions_value(&coord, &role_id, &query)
-                    .await?;
-                ensure_upstream_object(&value)?;
-                let mut rewritten_query = incoming_query.clone();
-                rewrite_role_versions(&base, &role_id, &coord, &mut value, &mut rewritten_query);
-                Ok(responses::json_response(&value, head_only))
+                self.handle_role_versions(&base, &role_id, raw_query, head_only)
+                    .await
             }
             AnsibleRequest::RoleArtifact { coord, version } => {
                 self.serve_role_artifact(&coord, &version, head_only).await
@@ -752,6 +763,188 @@ impl AnsibleProxy {
             | AnsibleRequest::CollectionImportTask { .. } => Ok(
                 RepoResponse::unsupported_method_response(request.parts.method, self.full_type()),
             ),
+        }
+    }
+
+    async fn handle_collection_info(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let path = format!("v3/collections/{}/{}", coord.namespace, coord.name);
+        match self
+            .fetch_value(&path, "")
+            .await
+            .and_then(|value| ensure_upstream_object(&value).map(|()| value))
+        {
+            Ok(mut value) => {
+                rewrite_collection_info(base, coord, &mut value);
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) if is_upstream_unavailable(&err) => {
+                let Some(value) = self.cached_collection_info(base, coord).await? else {
+                    return Err(err);
+                };
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handle_collection_versions(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+        raw_query: Option<&str>,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let incoming_query = CollectionVersionQuery::parse(raw_query)?;
+        let query = incoming_query.canonical_query_string();
+        let path = format!("v3/collections/{}/{}/versions", coord.namespace, coord.name);
+        match self
+            .fetch_value(&path, &query)
+            .await
+            .and_then(|value| ensure_upstream_object(&value).map(|()| value))
+        {
+            Ok(mut value) => {
+                rewrite_collection_versions(base, coord, &mut value);
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) if is_upstream_unavailable(&err) => {
+                let Some(value) = self
+                    .cached_collection_versions(base, coord, &incoming_query)
+                    .await?
+                else {
+                    return Err(err);
+                };
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn attach_local_collection_artifact(
+        &self,
+        coord: &CollectionCoordinate,
+        version: &str,
+        value: &mut Value,
+    ) {
+        if let Ok(Some(loaded)) = catalog::find_artifact_version(
+            &self.site().database,
+            self.id(),
+            AnsibleKind::Collection,
+            &coord.namespace,
+            &coord.name,
+            version,
+        )
+        .await
+            && let AnsibleArtifactMetadata::Collection {
+                filename,
+                sha256,
+                size,
+                ..
+            } = loaded.metadata
+        {
+            value["artifact"] = json!({
+                "filename": filename,
+                "sha256": sha256,
+                "size": size,
+            });
+        }
+    }
+
+    async fn handle_collection_version(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+        version: &str,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let path = format!(
+            "v3/collections/{}/{}/versions/{}",
+            coord.namespace, coord.name, version
+        );
+        match self
+            .fetch_value(&path, "")
+            .await
+            .and_then(|value| ensure_upstream_object(&value).map(|()| value))
+        {
+            Ok(mut value) => {
+                rewrite_collection_version(base, coord, version, &mut value);
+                self.attach_local_collection_artifact(coord, version, &mut value)
+                    .await;
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) if is_upstream_unavailable(&err) => {
+                let Some(value) = self.cached_collection_version(base, coord, version).await?
+                else {
+                    return Err(err);
+                };
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handle_role_search(
+        &self,
+        base: &str,
+        raw_query: Option<&str>,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let incoming_query = RoleSearchQuery::parse(raw_query)?;
+        let query = incoming_query.canonical_query_string();
+        match self
+            .fetch_role_search_value(&query)
+            .await
+            .and_then(|(value, _)| ensure_upstream_object(&value).map(|()| value))
+        {
+            Ok(mut value) => {
+                rewrite_role_search(base, &mut value, &incoming_query);
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) if is_upstream_unavailable(&err) => {
+                let Some(value) = self.cached_role_search(base, &incoming_query).await? else {
+                    return Err(err);
+                };
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn handle_role_versions(
+        &self,
+        base: &str,
+        role_id: &str,
+        raw_query: Option<&str>,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let incoming_query = RoleVersionQuery::parse(raw_query)?;
+        let coord = role_identity_from_id(role_id)
+            .ok_or_else(|| AnsibleRepositoryError::NotFound("Role not found".to_string()))?;
+        let query = incoming_query.canonical_query_string();
+        match self
+            .fetch_role_versions_value(&coord, role_id, &query)
+            .await
+            .and_then(|value| ensure_upstream_object(&value).map(|()| value))
+        {
+            Ok(mut value) => {
+                let mut rewritten_query = incoming_query.clone();
+                rewrite_role_versions(base, role_id, &coord, &mut value, &mut rewritten_query);
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) if is_upstream_unavailable(&err) => {
+                let Some(value) = self
+                    .cached_role_versions(base, role_id, &coord, &incoming_query)
+                    .await?
+                else {
+                    return Err(err);
+                };
+                Ok(responses::json_response(&value, head_only))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -773,10 +966,7 @@ impl AnsibleProxy {
             .and_then(Value::as_array)
             .and_then(|results| {
                 results.iter().find(|item| {
-                    let username = item
-                        .get("username")
-                        .or_else(|| item.get("github_user"))
-                        .and_then(Value::as_str);
+                    let username = upstream_role_username(item);
                     let name = item.get("name").and_then(Value::as_str);
                     username.is_some_and(|value| value.eq_ignore_ascii_case(&coord.namespace))
                         && name.is_some_and(|value| value.eq_ignore_ascii_case(&coord.name))
@@ -904,6 +1094,43 @@ impl AnsibleProxy {
         self.open_valid_cached_artifact(cache_path, row).await
     }
 
+    async fn check_existing_proxy_artifact(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        metadata: &AnsibleArtifactMetadata,
+        cache_path: &str,
+    ) -> Result<ExistingProxyArtifact, AnsibleRepositoryError> {
+        let Some(row) = Self::cached_artifact_row_in(
+            tx,
+            self.id(),
+            cache_path,
+            &metadata.project_key(),
+            metadata.version(),
+        )
+        .await?
+        else {
+            return Ok(ExistingProxyArtifact::MissingOrRepairable);
+        };
+        let committed_digest = row.1.clone();
+        if self
+            .open_valid_cached_artifact(cache_path, row)
+            .await?
+            .is_some()
+        {
+            return Ok(ExistingProxyArtifact::ValidHit);
+        }
+        if let Some(committed) = committed_digest
+            .as_deref()
+            .and_then(|digest| digest.strip_prefix("sha256:"))
+            && !committed.eq_ignore_ascii_case(metadata.sha256())
+        {
+            return Err(AnsibleRepositoryError::IntegrityFailed(
+                "cached artifact digest does not match staged upstream archive".to_string(),
+            ));
+        }
+        Ok(ExistingProxyArtifact::MissingOrRepairable)
+    }
+
     async fn publish_proxy_artifact(
         &self,
         metadata: &AnsibleArtifactMetadata,
@@ -917,33 +1144,18 @@ impl AnsibleProxy {
             &metadata.project_key(),
         )
         .await?;
-        let existing = Self::cached_artifact_row_in(
-            &mut tx,
-            self.id(),
-            cache_path,
-            &metadata.project_key(),
-            metadata.version(),
-        )
-        .await?;
-        if let Some(row) = existing {
-            let committed_digest = row.1.clone();
-            if self
-                .open_valid_cached_artifact(cache_path, row)
-                .await?
-                .is_some()
-            {
+        match self
+            .check_existing_proxy_artifact(&mut tx, metadata, cache_path)
+            .await
+        {
+            Ok(ExistingProxyArtifact::ValidHit) => {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            if let Some(committed) = committed_digest
-                .as_deref()
-                .and_then(|digest| digest.strip_prefix("sha256:"))
-                && !committed.eq_ignore_ascii_case(metadata.sha256())
-            {
+            Ok(ExistingProxyArtifact::MissingOrRepairable) => {}
+            Err(err) => {
                 let _ = tx.rollback().await;
-                return Err(AnsibleRepositoryError::IntegrityFailed(
-                    "cached artifact digest does not match staged upstream archive".to_string(),
-                ));
+                return Err(err);
             }
         }
         super::save_file_hidden_then_move(
@@ -967,12 +1179,10 @@ impl AnsibleProxy {
             Ok(recorded) => recorded,
             Err(err) => {
                 let _ = tx.rollback().await;
-                return Err(map_catalog_error(err));
+                return Err(err.into());
             }
         };
-        if let Err(err) = tx.commit().await {
-            return Err(err.into());
-        }
+        tx.commit().await?;
         if let Some(previous_path) = recorded.previous_path.as_deref()
             && previous_path != cache_path
             && let Err(err) = self
@@ -990,22 +1200,11 @@ impl AnsibleProxy {
         Ok(Some(recorded))
     }
 
-    async fn serve_collection_artifact(
+    async fn fetch_collection_download_spec(
         &self,
         coord: &CollectionCoordinate,
         version: &str,
-        head_only: bool,
-    ) -> Result<RepoResponse, AnsibleRepositoryError> {
-        let cache_path = super::types::proxy_collection_cache_path(coord, version);
-        let storage_path = StoragePath::from(cache_path.as_str());
-        let lock = self.download_lock(&cache_path);
-        let _guard = lock.lock().await;
-        if let Some(file) = self
-            .valid_cached_artifact(&cache_path, &coord.project_key(), version)
-            .await?
-        {
-            return Ok(responses::stored_file_response(Some(file), head_only)?);
-        }
+    ) -> Result<(String, Url, UrlScope), AnsibleRepositoryError> {
         let metadata_path = format!(
             "v3/collections/{}/{}/versions/{}",
             coord.namespace, coord.name, version
@@ -1036,6 +1235,27 @@ impl AnsibleProxy {
                 AnsibleRepositoryError::BadGateway(format!("invalid download_url: {err}"))
             })?;
         let scope = Self::download_scope_for_url(&url, &metadata_source.route_base, false)?;
+        Ok((expected_sha, url, scope))
+    }
+
+    async fn serve_collection_artifact(
+        &self,
+        coord: &CollectionCoordinate,
+        version: &str,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
+        let cache_path = super::types::proxy_collection_cache_path(coord, version);
+        let storage_path = StoragePath::from(cache_path.as_str());
+        let lock = self.download_lock(&cache_path);
+        let _guard = lock.lock().await;
+        if let Some(file) = self
+            .valid_cached_artifact(&cache_path, &coord.project_key(), version)
+            .await?
+        {
+            return Ok(responses::stored_file_response(Some(file), head_only)?);
+        }
+        let (expected_sha, url, scope) =
+            self.fetch_collection_download_spec(coord, version).await?;
         let staged = self.download_to_stage(url, &scope).await?;
         let actual_sha = staged.digest();
         if actual_sha != expected_sha {
@@ -1059,7 +1279,7 @@ impl AnsibleProxy {
             name: coord.name.clone(),
             version: version.to_string(),
             filename: parsed.filename.clone(),
-            sha256: actual_sha.clone(),
+            sha256: actual_sha,
             size: staged.size,
             metadata_sha256: Some(parsed.manifest_sha256.clone()),
             collection_info: parsed.collection_info.clone(),
@@ -1109,7 +1329,7 @@ impl AnsibleProxy {
                 break;
             };
             let next_query = next.split_once('?').map(|(_, query)| query).unwrap_or("");
-            let parsed = RoleVersionQuery::parse(Some(next_query)).map_err(Self::map_path_error)?;
+            let parsed = RoleVersionQuery::parse(Some(next_query))?;
             let Some(next_page) = parsed.page else {
                 break;
             };
@@ -1121,6 +1341,197 @@ impl AnsibleProxy {
         Err(AnsibleRepositoryError::NotFound(format!(
             "role {} version {version} not found",
             coord.project_key()
+        )))
+    }
+
+    async fn filter_cached_collection_versions(
+        &self,
+        coord: &CollectionCoordinate,
+        versions: Vec<catalog::LoadedVersion>,
+    ) -> Result<Vec<catalog::LoadedVersion>, AnsibleRepositoryError> {
+        let mut cached = Vec::with_capacity(versions.len());
+        for loaded in versions {
+            let cache_path =
+                super::types::proxy_collection_cache_path(coord, loaded.metadata.version());
+            if self
+                .valid_cached_artifact(&cache_path, &coord.project_key(), loaded.metadata.version())
+                .await?
+                .is_some()
+            {
+                cached.push(loaded);
+            }
+        }
+        Ok(cached)
+    }
+
+    async fn filter_cached_role_versions(
+        &self,
+        coord: &RoleCoordinate,
+        versions: Vec<catalog::LoadedVersion>,
+    ) -> Result<Vec<catalog::LoadedVersion>, AnsibleRepositoryError> {
+        let mut cached = Vec::with_capacity(versions.len());
+        for loaded in versions {
+            let cache_path = super::types::proxy_role_cache_path(coord, loaded.metadata.version());
+            if self
+                .valid_cached_artifact(&cache_path, &coord.project_key(), loaded.metadata.version())
+                .await?
+                .is_some()
+            {
+                cached.push(loaded);
+            }
+        }
+        Ok(cached)
+    }
+
+    async fn cached_collection_info(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+    ) -> Result<Option<Value>, AnsibleRepositoryError> {
+        let Some(project) =
+            catalog::find_project_by_key(&self.site().database, self.id(), &coord.project_key())
+                .await?
+        else {
+            return Ok(None);
+        };
+        let versions = catalog::list_project_versions(&self.site().database, &project).await?;
+        let cached = self
+            .filter_cached_collection_versions(coord, versions)
+            .await?;
+        if cached.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(responses::collection_info_json(
+            base, coord, &project, &cached,
+        )))
+    }
+
+    async fn cached_collection_versions(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+        query: &CollectionVersionQuery,
+    ) -> Result<Option<Value>, AnsibleRepositoryError> {
+        let Some(project) =
+            catalog::find_project_by_key(&self.site().database, self.id(), &coord.project_key())
+                .await?
+        else {
+            return Ok(None);
+        };
+        let versions = catalog::list_project_versions(&self.site().database, &project).await?;
+        let mut cached = self
+            .filter_cached_collection_versions(coord, versions)
+            .await?;
+        if cached.is_empty() {
+            return Ok(None);
+        }
+        cached.sort_by(|a, b| {
+            let left = super::types::parse_collection_version(a.metadata.version()).ok();
+            let right = super::types::parse_collection_version(b.metadata.version()).ok();
+            right.cmp(&left)
+        });
+        let limit = query.limit.unwrap_or(100);
+        let offset = query.offset.unwrap_or(0);
+        Ok(Some(responses::collection_versions_json(
+            base, coord, &cached, limit, offset,
+        )))
+    }
+
+    async fn cached_collection_version(
+        &self,
+        base: &str,
+        coord: &CollectionCoordinate,
+        version: &str,
+    ) -> Result<Option<Value>, AnsibleRepositoryError> {
+        let Some(loaded) = catalog::find_artifact_version(
+            &self.site().database,
+            self.id(),
+            AnsibleKind::Collection,
+            &coord.namespace,
+            &coord.name,
+            version,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let cache_path = super::types::proxy_collection_cache_path(coord, version);
+        if self
+            .valid_cached_artifact(&cache_path, &coord.project_key(), version)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(responses::collection_version_json(
+            base,
+            coord,
+            &loaded.project,
+            &loaded.version,
+            &loaded.metadata,
+        )))
+    }
+
+    async fn cached_role_search(
+        &self,
+        base: &str,
+        query: &RoleSearchQuery,
+    ) -> Result<Option<Value>, AnsibleRepositoryError> {
+        let owner_filter = query
+            .owner_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let name_filter = query
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let candidates = catalog::list_role_projects_with_versions(
+            &self.site().database,
+            self.id(),
+            owner_filter,
+            name_filter,
+        )
+        .await?;
+        let mut entries = Vec::with_capacity(candidates.len());
+        for (project, versions) in candidates {
+            let Some(coord) = catalog::role_coordinate_from_project(&project) else {
+                continue;
+            };
+            let cached = self.filter_cached_role_versions(&coord, versions).await?;
+            if !cached.is_empty() {
+                entries.push((project, cached));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut value = responses::role_search_json(base, &entries, query);
+        rewrite_role_search(base, &mut value, query);
+        Ok(Some(value))
+    }
+
+    async fn cached_role_versions(
+        &self,
+        base: &str,
+        role_id: &str,
+        coord: &RoleCoordinate,
+        query: &RoleVersionQuery,
+    ) -> Result<Option<Value>, AnsibleRepositoryError> {
+        let Some(project) =
+            catalog::find_project_by_key(&self.site().database, self.id(), &coord.project_key())
+                .await?
+        else {
+            return Ok(None);
+        };
+        let versions = catalog::list_project_versions(&self.site().database, &project).await?;
+        let cached = self.filter_cached_role_versions(coord, versions).await?;
+        if cached.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(responses::role_versions_json(
+            base, role_id, coord, &cached, query,
         )))
     }
 
@@ -1362,18 +1773,41 @@ fn non_null_link<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .find_map(|key| value.get(*key).and_then(Value::as_str))
 }
 
+fn is_upstream_unavailable(error: &AnsibleRepositoryError) -> bool {
+    matches!(
+        error,
+        AnsibleRepositoryError::Unavailable(_)
+            | AnsibleRepositoryError::GatewayTimeout(_)
+            | AnsibleRepositoryError::BadGateway(_)
+    )
+}
+
+fn upstream_role_username(item: &Value) -> Option<&str> {
+    item.get("username")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            item.get("summary_fields")
+                .and_then(|summary| summary.get("namespace"))
+                .and_then(|namespace| namespace.get("name"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| {
+            item.get("github_user")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
 pub(super) fn rewrite_role_search(base: &str, value: &mut Value, current_query: &RoleSearchQuery) {
     if let Some(results) = value.get_mut("results").and_then(Value::as_array_mut) {
         let mut rewritten = Vec::with_capacity(results.len());
         for mut result in results.drain(..) {
+            let username = upstream_role_username(&result).map(ToOwned::to_owned);
             let Some(object) = result.as_object_mut() else {
                 continue;
             };
-            let username = object
-                .get("username")
-                .or_else(|| object.get("github_user"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
             let name = object
                 .get("name")
                 .and_then(Value::as_str)
@@ -1489,30 +1923,13 @@ fn map_upstream_error(error: UpstreamError) -> AnsibleRepositoryError {
     }
 }
 
-fn map_handler_error(error: RepositoryHandlerError) -> AnsibleRepositoryError {
-    AnsibleRepositoryError::Other(Box::new(error))
-}
-
-fn map_catalog_error(error: catalog::AnsibleCatalogError) -> AnsibleRepositoryError {
+pub(super) fn map_archive_error(error: super::archive::ArchiveError) -> AnsibleRepositoryError {
     match error {
-        catalog::AnsibleCatalogError::Conflict => {
-            AnsibleRepositoryError::Conflict("artifact version already exists".to_string())
-        }
-        other => {
-            AnsibleRepositoryError::Other(Box::new(crate::error::OtherInternalError::new(other)))
-        }
-    }
-}
-
-fn map_archive_error(error: super::archive::ArchiveError) -> AnsibleRepositoryError {
-    match error {
-        super::archive::ArchiveError::TooLarge(message) => {
-            AnsibleRepositoryError::PayloadTooLarge(message)
-        }
-        super::archive::ArchiveError::Malformed(message)
+        super::archive::ArchiveError::TooLarge(message)
+        | super::archive::ArchiveError::Malformed(message)
         | super::archive::ArchiveError::UnsafePath(message)
         | super::archive::ArchiveError::InvalidMetadata(message) => {
-            AnsibleRepositoryError::InvalidRequest(message)
+            AnsibleRepositoryError::BadGateway(message)
         }
         super::archive::ArchiveError::Io(error) => {
             AnsibleRepositoryError::Other(Box::new(crate::error::OtherInternalError::new(error)))

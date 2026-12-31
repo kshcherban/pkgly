@@ -263,30 +263,47 @@ else
     fail "Proxy role search did not preserve the local path or pagination query"
 fi
 
+delete_repo() {
+    local id="$1" status
+    status=$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
+        -H "$(get_auth_header)" "${PKGLY_URL}/api/repository/${id}") || return 1
+    [ "$status" = "204" ]
+}
+
 verify_s3_replacement_and_cache() {
     local hosted="ansible-s3-h-${RUN_ID}" proxy="ansible-s3-p-${RUN_ID}"
     local s3_url="${PKGLY_URL}/repositories/test-s3-storage"
     local hosted_url="${s3_url}/${hosted}" proxy_url="${s3_url}/${proxy}"
     local upload_path="roles/${NS}/${ROLE_NAME}/1.0.0.tar.gz"
     local download_path="api/v1/roles/artifacts/${NS}/${ROLE_NAME}/1.0.0.tar.gz"
-    local proxy_config
+    local proxy_config hosted_id="" proxy_id="" rc=0
     proxy_config=$(jq -cn --arg url "$hosted_url" \
         '{type:"Proxy",config:{routes:[{url:$url,name:"hosted"}]}}') || return 1
-    create_repo ansible "$hosted" '{"type":"Hosted","config":{"overwrite":true}}' test-s3-storage >/dev/null || return 1
-    create_repo ansible "$proxy" "$proxy_config" test-s3-storage >/dev/null || return 1
-    curl -fsS -o /dev/null -X PUT -H "$(get_auth_header)" --data-binary "@$WORKSPACE/role.tar.gz" \
-        "${hosted_url}/${upload_path}" || return 1
-    curl -fsS "${proxy_url}/${download_path}" -o "$WORKSPACE/s3-cold.tar.gz" || return 1
-    cmp "$WORKSPACE/role.tar.gz" "$WORKSPACE/s3-cold.tar.gz" || return 1
-
-    printf '\n# Updated archive\n' >> "$role_root/tasks/main.yml" || return 1
-    tar -C "$WORKSPACE/role-src" -czf "$WORKSPACE/role-replacement.tar.gz" "${NS}.${ROLE_NAME}" || return 1
-    curl -fsS -o /dev/null -X PUT -H "$(get_auth_header)" --data-binary "@$WORKSPACE/role-replacement.tar.gz" \
-        "${hosted_url}/${upload_path}" || return 1
-    curl -fsS "${hosted_url}/${download_path}" -o "$WORKSPACE/s3-hosted.tar.gz" || return 1
-    cmp "$WORKSPACE/role-replacement.tar.gz" "$WORKSPACE/s3-hosted.tar.gz" || return 1
-    curl -fsS "${proxy_url}/${download_path}" -o "$WORKSPACE/s3-warm.tar.gz" || return 1
-    cmp "$WORKSPACE/role.tar.gz" "$WORKSPACE/s3-warm.tar.gz"
+    hosted_id=$(create_repo ansible "$hosted" '{"type":"Hosted","config":{"overwrite":true}}' test-s3-storage) || return 1
+    proxy_id=$(create_repo ansible "$proxy" "$proxy_config" test-s3-storage) || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        {
+            curl -fsS -o /dev/null -X PUT -H "$(get_auth_header)" --data-binary "@$WORKSPACE/role.tar.gz" \
+                "${hosted_url}/${upload_path}" && \
+            curl -fsS "${proxy_url}/${download_path}" -o "$WORKSPACE/s3-cold.tar.gz" && \
+            cmp "$WORKSPACE/role.tar.gz" "$WORKSPACE/s3-cold.tar.gz" && \
+            printf '\n# Updated archive\n' >> "$role_root/tasks/main.yml" && \
+            tar -C "$WORKSPACE/role-src" -czf "$WORKSPACE/role-replacement.tar.gz" "${NS}.${ROLE_NAME}" && \
+            curl -fsS -o /dev/null -X PUT -H "$(get_auth_header)" --data-binary "@$WORKSPACE/role-replacement.tar.gz" \
+                "${hosted_url}/${upload_path}" && \
+            curl -fsS "${hosted_url}/${download_path}" -o "$WORKSPACE/s3-hosted.tar.gz" && \
+            cmp "$WORKSPACE/role-replacement.tar.gz" "$WORKSPACE/s3-hosted.tar.gz" && \
+            curl -fsS "${proxy_url}/${download_path}" -o "$WORKSPACE/s3-warm.tar.gz" && \
+            cmp "$WORKSPACE/role.tar.gz" "$WORKSPACE/s3-warm.tar.gz"
+        } || rc=$?
+    fi
+    if [ -n "$proxy_id" ]; then
+        delete_repo "$proxy_id" || rc=1
+    fi
+    if [ -n "$hosted_id" ]; then
+        delete_repo "$hosted_id" || rc=1
+    fi
+    return "$rc"
 }
 
 print_test "S3 hosted replacement preserves the indexed proxy archive"

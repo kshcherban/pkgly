@@ -44,4 +44,4 @@ Collection version pagination `links` and role `next`/`next_link`/`previous`/`pr
 - Hosted writes require authentication with `Write` permission.
 - Private repositories require read permission. Repository auth configuration can additionally require authentication for all reads.
 - Proxy repositories are read-only; `POST`/`PUT` return `405`.
-- Invalid multipart/archive data returns `400`; oversized archives return `413`; duplicate versions return `409`; missing versions return `404`; upstream integrity mismatches return `502`.
+- Invalid hosted multipart/archive data returns `400`; oversized hosted archives return `413`; duplicate versions return `409`; missing versions return `404`; upstream archive validation or integrity failures return `502`.

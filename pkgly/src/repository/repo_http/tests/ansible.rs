@@ -50,6 +50,14 @@ async fn setup_with_app_url(proxy_url: Option<&str>, app_url: &str) -> TestSetup
 }
 
 async fn setup_with_proxy_routes(proxy_urls: &[String], app_url: &str) -> TestSetup {
+    setup_with_proxy_routes_and_ttl(proxy_urls, app_url, 3600).await
+}
+
+async fn setup_with_proxy_routes_and_ttl(
+    proxy_urls: &[String],
+    app_url: &str,
+    metadata_cache_ttl: u64,
+) -> TestSetup {
     let db = fresh_db().await;
     let root = tempfile::tempdir().expect("tempdir");
     let storage = NewDBStorage::new(
@@ -137,7 +145,7 @@ async fn setup_with_proxy_routes(proxy_urls: &[String], app_url: &str) -> TestSe
                         "type":"Proxy",
                         "config":{
                             "routes":routes,
-                            "metadata_cache_ttl":3600
+                            "metadata_cache_ttl":metadata_cache_ttl
                         }
                     }),
                 ),
@@ -1826,4 +1834,485 @@ async fn proxy_rejects_changed_repair_for_active_cache_digest() {
     .unwrap();
     assert_eq!(repaired_digest, format!("sha256:{changed_sha}"));
     task.abort();
+}
+
+#[tokio::test]
+async fn hosted_publish_accepts_case_insensitive_multipart_content_type() {
+    let setup = setup(None).await;
+    let _guard = DB_LOCK.lock().await;
+    let archive = collection_bytes("acme", "mixedcase", "1.0.0", json!({}));
+    let boundary = "mixedcaseboundary";
+    let body = multipart_body(boundary, &archive, None, false);
+    let content_type = format!("Multipart/Form-Data; boundary={boundary}");
+    let response = send(
+        &setup.site,
+        "hosted",
+        Method::POST,
+        "api/v3/artifacts/collections/",
+        None,
+        setup.auth.clone(),
+        &[("content-type", &content_type)],
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn hosted_role_search_filters_exact_owner_and_name_without_wildcard_collisions() {
+    let setup = setup(None).await;
+    let _guard = DB_LOCK.lock().await;
+    for (owner, name, version) in [
+        ("acme_ops", "web_app", "1.0.0"),
+        ("acme_ops", "web_app", "1.1.0"),
+        ("acmexops", "webxapp", "1.0.0"),
+        ("acme_ops", "db_app", "2.0.0"),
+    ] {
+        let response = send(
+            &setup.site,
+            "hosted",
+            Method::PUT,
+            &format!("roles/{owner}/{name}/{version}.tar.gz"),
+            None,
+            setup.auth.clone(),
+            &[],
+            role_bytes(owner, name),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let by_owner = send(
+        &setup.site,
+        "hosted",
+        Method::GET,
+        "api/v1/roles/",
+        Some("owner__username=ACME_OPS"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(by_owner.status(), StatusCode::OK);
+    let by_owner = json_body(by_owner).await;
+    let results = by_owner["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "db_app");
+    assert_eq!(results[1]["name"], "web_app");
+    assert_eq!(
+        results[1]["summary_fields"]["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let exact = send(
+        &setup.site,
+        "hosted",
+        Method::GET,
+        "api/v1/roles/",
+        Some("owner__username=acme_ops&name=web_app"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(exact.status(), StatusCode::OK);
+    let exact = json_body(exact).await;
+    let exact_results = exact["results"].as_array().unwrap();
+    assert_eq!(exact_results.len(), 1);
+    assert_eq!(exact_results[0]["username"], "acme_ops");
+    assert_eq!(exact_results[0]["name"], "web_app");
+}
+
+#[tokio::test]
+async fn proxy_multi_route_keeps_stale_cache_when_primary_errors_and_secondary_misses() {
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_origin = format!("http://{primary_addr}");
+
+    let secondary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_addr = secondary_listener.local_addr().unwrap();
+    let secondary_origin = format!("http://{secondary_addr}");
+
+    let route1 = format!("{primary_origin}/repositories/{STORAGE}/hosted");
+    let route2 = format!("{secondary_origin}/repositories/{STORAGE}/overwrite");
+    let setup = setup_with_proxy_routes_and_ttl(&[route1, route2], &primary_origin, 0).await;
+    let _guard = DB_LOCK.lock().await;
+
+    let archive = collection_bytes("acme", "stale", "1.0.0", json!({}));
+    let boundary = "staleboundary";
+    let body = multipart_body(boundary, &archive, None, false);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let publish = send(
+        &setup.site,
+        "hosted",
+        Method::POST,
+        "api/v3/artifacts/collections/",
+        None,
+        setup.auth.clone(),
+        &[("content-type", &content_type)],
+        body,
+    )
+    .await;
+    assert_eq!(publish.status(), StatusCode::ACCEPTED);
+    let role_put = send(
+        &setup.site,
+        "hosted",
+        Method::PUT,
+        "roles/acme/stalerole/1.0.0.tar.gz",
+        None,
+        setup.auth.clone(),
+        &[],
+        role_bytes("acme", "stalerole"),
+    )
+    .await;
+    assert_eq!(role_put.status(), StatusCode::CREATED);
+
+    let primary_app = crate::app::routes::build_app_router(
+        setup.site.clone(),
+        crate::app::config::MaxUpload::default(),
+        false,
+    );
+    let secondary_app = crate::app::routes::build_app_router(
+        setup.site.clone(),
+        crate::app::config::MaxUpload::default(),
+        false,
+    );
+    let primary_task = tokio::spawn(async move {
+        let _ = axum::serve(primary_listener, primary_app).await;
+    });
+    let secondary_task = tokio::spawn(async move {
+        let _ = axum::serve(secondary_listener, secondary_app).await;
+    });
+
+    // Warm metadata caches via route 1 (with TTL=0 so subsequent requests treat them as stale).
+    assert_eq!(
+        send(
+            &setup.site,
+            "proxy",
+            Method::GET,
+            "api/v3/collections/acme/stale/",
+            None,
+            RepositoryAuthentication::NoIdentification,
+            &[],
+            Vec::new(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &setup.site,
+            "proxy",
+            Method::GET,
+            "api/v1/roles/",
+            Some("owner__username=acme&name=stalerole"),
+            RepositoryAuthentication::NoIdentification,
+            &[],
+            Vec::new(),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Take primary route offline while secondary route stays up and returns 404 / empty results.
+    primary_task.abort();
+    let _ = primary_task.await;
+
+    let stale_info = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/acme/stale/",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(stale_info.status(), StatusCode::OK);
+    let stale_info = json_body(stale_info).await;
+    assert_eq!(stale_info["highest_version"]["version"], "1.0.0");
+
+    let stale_roles = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/",
+        Some("owner__username=acme&name=stalerole"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(stale_roles.status(), StatusCode::OK);
+    let stale_roles = json_body(stale_roles).await;
+    assert_eq!(stale_roles["results"].as_array().unwrap().len(), 1);
+    assert_eq!(stale_roles["results"][0]["id"], "acme.stalerole");
+
+    secondary_task.abort();
+}
+
+#[tokio::test]
+async fn proxy_serves_cached_collection_and_role_when_upstream_is_unavailable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let upstream_route = format!("{origin}/repositories/{STORAGE}/hosted");
+    let setup = setup_with_proxy_routes_and_ttl(&[upstream_route], &origin, 0).await;
+    let _guard = DB_LOCK.lock().await;
+
+    let collection_archive =
+        collection_bytes("acme", "offline", "1.0.0", json!({"acme.dep": ">=1.0.0"}));
+    let boundary = "offlineboundary";
+    let body = multipart_body(boundary, &collection_archive, None, false);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let publish = send(
+        &setup.site,
+        "hosted",
+        Method::POST,
+        "api/v3/artifacts/collections/",
+        None,
+        setup.auth.clone(),
+        &[("content-type", &content_type)],
+        body,
+    )
+    .await;
+    assert_eq!(publish.status(), StatusCode::ACCEPTED);
+
+    let role_archive = role_bytes("acme", "offline_role");
+    let role_put = send(
+        &setup.site,
+        "hosted",
+        Method::PUT,
+        "roles/acme/offline_role/1.0.0.tar.gz",
+        None,
+        setup.auth.clone(),
+        &[],
+        role_archive.clone(),
+    )
+    .await;
+    assert_eq!(role_put.status(), StatusCode::CREATED);
+
+    let app = crate::app::routes::build_app_router(
+        setup.site.clone(),
+        crate::app::config::MaxUpload::default(),
+        false,
+    );
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Download both collection and role artifacts through proxy so both are cached.
+    let dl_col = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/artifacts/acme/offline/1.0.0.tar.gz",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(dl_col.status(), StatusCode::OK);
+    assert_eq!(response_bytes(dl_col).await, collection_archive);
+
+    let dl_role = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/artifacts/acme/offline_role/1.0.0.tar.gz",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(dl_role.status(), StatusCode::OK);
+    assert_eq!(response_bytes(dl_role).await, role_archive);
+
+    // Take upstream completely offline AND wipe all metadata cache files so fallback must use cached catalog.
+    upstream_task.abort();
+    let _ = upstream_task.await;
+    let proxy_names =
+        crate::app::RepositoryStorageName::from((STORAGE.to_string(), "proxy".to_string()));
+    let proxy_repo = setup
+        .site
+        .get_repository_from_names(&proxy_names)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(stream) = proxy_repo
+        .get_storage()
+        .stream_directory(
+            proxy_repo.id(),
+            &StoragePath::from("ansible-proxy-cache/metadata/"),
+        )
+        .await
+        .unwrap()
+    {
+        let entries = collect_directory_stream(stream).await.unwrap();
+        for entry in entries {
+            proxy_repo
+                .get_storage()
+                .delete_file(
+                    proxy_repo.id(),
+                    &StoragePath::from(format!("ansible-proxy-cache/metadata/{}", entry.name())),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    // Collection discovery/info/versions/version/artifact all succeed offline.
+    let col_info = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/acme/offline/",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(col_info.status(), StatusCode::OK);
+    let col_info = json_body(col_info).await;
+    assert_eq!(col_info["highest_version"]["version"], "1.0.0");
+
+    let col_versions = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/acme/offline/versions/",
+        Some("limit=50"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(col_versions.status(), StatusCode::OK);
+    let col_versions = json_body(col_versions).await;
+    assert_eq!(col_versions["data"][0]["version"], "1.0.0");
+
+    let col_version = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/acme/offline/versions/1.0.0/",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(col_version.status(), StatusCode::OK);
+    let col_version = json_body(col_version).await;
+    assert_eq!(
+        col_version["metadata"]["dependencies"]["acme.dep"],
+        ">=1.0.0"
+    );
+    assert_eq!(
+        col_version["download_url"],
+        format!(
+            "{origin}/repositories/{STORAGE}/proxy/api/v3/collections/artifacts/acme/offline/1.0.0.tar.gz"
+        )
+    );
+
+    let offline_col_dl = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/artifacts/acme/offline/1.0.0.tar.gz",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(offline_col_dl.status(), StatusCode::OK);
+    assert_eq!(response_bytes(offline_col_dl).await, collection_archive);
+
+    // Role search/versions/artifact all succeed offline.
+    let role_search = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/",
+        Some("owner__username=acme&name=offline_role"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(role_search.status(), StatusCode::OK);
+    let role_search = json_body(role_search).await;
+    assert_eq!(role_search["results"][0]["id"], "acme.offline_role");
+
+    let role_versions = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/acme.offline_role/versions/",
+        Some("page_size=50"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(role_versions.status(), StatusCode::OK);
+    let role_versions = json_body(role_versions).await;
+    assert_eq!(role_versions["results"][0]["name"], "1.0.0");
+    assert_eq!(
+        role_versions["results"][0]["download_url"],
+        format!(
+            "{origin}/repositories/{STORAGE}/proxy/api/v1/roles/artifacts/acme/offline_role/1.0.0.tar.gz"
+        )
+    );
+
+    let offline_role_dl = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/artifacts/acme/offline_role/1.0.0.tar.gz",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(offline_role_dl.status(), StatusCode::OK);
+    assert_eq!(response_bytes(offline_role_dl).await, role_archive);
+
+    // Uncached collection and role still report upstream unavailable instead of false 404/empty.
+    let missing_col = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v3/collections/acme/uncached/",
+        None,
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(missing_col.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let missing_role = send(
+        &setup.site,
+        "proxy",
+        Method::GET,
+        "api/v1/roles/",
+        Some("owner__username=acme&name=uncached_role"),
+        RepositoryAuthentication::NoIdentification,
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(missing_role.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

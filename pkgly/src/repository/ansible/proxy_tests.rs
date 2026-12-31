@@ -334,3 +334,53 @@ fn proxy_cache_keys_are_scoped_by_path_and_query_and_hashes_are_strict() {
     assert!(normalize_sha256("not-a-hash").is_none());
     assert!(normalize_sha256(&"a".repeat(63)).is_none());
 }
+
+#[test]
+fn proxy_archive_validation_errors_map_to_bad_gateway() {
+    use super::{AnsibleRepositoryError, archive::ArchiveError, proxy::map_archive_error};
+
+    assert!(matches!(
+        map_archive_error(ArchiveError::InvalidMetadata("bad manifest".into())),
+        AnsibleRepositoryError::BadGateway(_)
+    ));
+    assert!(matches!(
+        map_archive_error(ArchiveError::Malformed("corrupt tar".into())),
+        AnsibleRepositoryError::BadGateway(_)
+    ));
+    assert!(matches!(
+        map_archive_error(ArchiveError::UnsafePath("../escape".into())),
+        AnsibleRepositoryError::BadGateway(_)
+    ));
+    assert!(matches!(
+        map_archive_error(ArchiveError::TooLarge("too big".into())),
+        AnsibleRepositoryError::BadGateway(_)
+    ));
+}
+
+#[test]
+fn role_search_rewriting_falls_back_to_summary_fields_namespace() {
+    let mut search = json!({
+        "count": 1,
+        "next": null,
+        "previous": null,
+        "results": [{
+            "id": 99,
+            "name": "demo",
+            "github_user": "github_owner",
+            "github_repo": "ansible-role-demo",
+            "summary_fields": {
+                "namespace": {
+                    "id": 7,
+                    "name": "galaxy_ns"
+                }
+            }
+        }]
+    });
+    rewrite_role_search(BASE, &mut search, &RoleSearchQuery::default());
+    assert_eq!(search["results"][0]["id"], "galaxy_ns.demo");
+    assert_eq!(search["results"][0]["username"], "galaxy_ns");
+    assert_eq!(
+        search["results"][0]["summary_fields"]["namespace"]["name"],
+        "galaxy_ns"
+    );
+}

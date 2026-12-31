@@ -27,8 +27,8 @@ use super::{
     catalog::{self, RecordOutcome},
     configs::{AnsibleHostedConfig, AnsibleRepositoryConfigType},
     paths::{
-        AnsiblePathError, AnsibleRequest, CollectionVersionQuery, RoleSearchQuery,
-        RoleVersionQuery, parse_ansible_request,
+        AnsibleRequest, CollectionVersionQuery, RoleSearchQuery, RoleVersionQuery,
+        parse_ansible_request,
     },
     responses,
     types::{
@@ -125,13 +125,6 @@ impl AnsibleHosted {
         .await?)
     }
 
-    fn map_path_error(error: AnsiblePathError) -> AnsibleRepositoryError {
-        match error {
-            AnsiblePathError::NotFound(message) => AnsibleRepositoryError::NotFound(message),
-            other => AnsibleRepositoryError::InvalidRequest(other.to_string()),
-        }
-    }
-
     async fn handle_read(
         &self,
         request: RepositoryRequest,
@@ -139,27 +132,42 @@ impl AnsibleHosted {
     ) -> Result<RepoResponse, AnsibleRepositoryError> {
         if !self
             .authorize_read(&request.authentication, &request.auth_config)
-            .await
-            .map_err(map_handler_error)?
+            .await?
         {
             return Ok(RepoResponse::unauthorized());
         }
         let base = self.base_url(&request.parts.headers);
-        let parsed =
-            parse_ansible_request(&request.path.to_string()).map_err(Self::map_path_error)?;
+        let parsed = parse_ansible_request(&request.path.to_string())?;
+        self.dispatch_read(
+            &base,
+            parsed,
+            request.parts.uri.query(),
+            request.parts.method,
+            head_only,
+        )
+        .await
+    }
+
+    async fn dispatch_read(
+        &self,
+        base: &str,
+        parsed: AnsibleRequest,
+        raw_query: Option<&str>,
+        method: http::Method,
+        head_only: bool,
+    ) -> Result<RepoResponse, AnsibleRepositoryError> {
         match parsed {
             AnsibleRequest::Discovery => Ok(responses::discovery_response(head_only)),
             AnsibleRequest::CollectionInfo { coord } => {
-                self.serve_collection_info(&base, &coord, head_only).await
+                self.serve_collection_info(base, &coord, head_only).await
             }
             AnsibleRequest::CollectionVersions { coord } => {
-                let query = CollectionVersionQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                self.serve_collection_versions(&base, &coord, &query, head_only)
+                let query = CollectionVersionQuery::parse(raw_query)?;
+                self.serve_collection_versions(base, &coord, &query, head_only)
                     .await
             }
             AnsibleRequest::CollectionVersion { coord, version } => {
-                self.serve_collection_version(&base, &coord, &version, head_only)
+                self.serve_collection_version(base, &coord, &version, head_only)
                     .await
             }
             AnsibleRequest::CollectionArtifact { coord, version } => {
@@ -176,14 +184,12 @@ impl AnsibleHosted {
                 self.serve_collection_task(&task_id, head_only).await
             }
             AnsibleRequest::RoleSearch => {
-                let query = RoleSearchQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                self.serve_role_search(&base, &query, head_only).await
+                let query = RoleSearchQuery::parse(raw_query)?;
+                self.serve_role_search(base, &query, head_only).await
             }
             AnsibleRequest::RoleVersions { role_id } => {
-                let query = RoleVersionQuery::parse(request.parts.uri.query())
-                    .map_err(Self::map_path_error)?;
-                self.serve_role_versions(&base, &role_id, &query, head_only)
+                let query = RoleVersionQuery::parse(raw_query)?;
+                self.serve_role_versions(base, &role_id, &query, head_only)
                     .await
             }
             AnsibleRequest::RoleArtifact { coord, version } => {
@@ -197,7 +203,7 @@ impl AnsibleHosted {
                 .await
             }
             AnsibleRequest::CollectionPublish | AnsibleRequest::RoleUpload { .. } => Ok(
-                RepoResponse::unsupported_method_response(request.parts.method, self.full_type()),
+                RepoResponse::unsupported_method_response(method, self.full_type()),
             ),
         }
     }
@@ -271,8 +277,7 @@ impl AnsibleHosted {
             &coord.name,
             version,
         )
-        .await
-        .map_err(map_catalog_error)?
+        .await?
         else {
             return Ok(RepoResponse::basic_text_response(
                 StatusCode::NOT_FOUND,
@@ -302,8 +307,7 @@ impl AnsibleHosted {
         };
         let Some(loaded) =
             catalog::find_collection_version_by_id(&self.0.site.database, self.id(), task_id)
-                .await
-                .map_err(map_catalog_error)?
+                .await?
         else {
             return Ok(RepoResponse::basic_text_response(
                 StatusCode::NOT_FOUND,
@@ -320,42 +324,23 @@ impl AnsibleHosted {
         query: &RoleSearchQuery,
         head_only: bool,
     ) -> Result<RepoResponse, AnsibleRepositoryError> {
-        let projects = catalog::list_role_projects(&self.0.site.database, self.id()).await?;
         let owner_filter = query
             .owner_username
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_ascii_lowercase);
+            .filter(|value| !value.is_empty());
         let name_filter = query
             .name
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_ascii_lowercase);
-        let mut entries = Vec::new();
-        for project in projects {
-            let Some(coord) = catalog::role_coordinate_from_project(&project) else {
-                continue;
-            };
-            if owner_filter
-                .as_deref()
-                .is_some_and(|owner| owner != coord.namespace)
-            {
-                continue;
-            }
-            if name_filter
-                .as_deref()
-                .is_some_and(|name| name != coord.name)
-            {
-                continue;
-            }
-            let versions = catalog::list_project_versions(&self.0.site.database, &project).await?;
-            if versions.is_empty() {
-                continue;
-            }
-            entries.push((project, versions));
-        }
+            .filter(|value| !value.is_empty());
+        let entries = catalog::list_role_projects_with_versions(
+            &self.0.site.database,
+            self.id(),
+            owner_filter,
+            name_filter,
+        )
+        .await?;
         Ok(responses::json_response(
             &responses::role_search_json(base, &entries, query),
             head_only,
@@ -406,8 +391,7 @@ impl AnsibleHosted {
         catalog::lock_project_shared(&mut tx, self.id(), &key).await?;
         let loaded =
             catalog::find_artifact_version_in(&mut tx, self.id(), kind, namespace, name, version)
-                .await
-                .map_err(map_catalog_error)?;
+                .await?;
         let Some(loaded) = loaded else {
             tx.rollback().await?;
             return Ok(RepoResponse::basic_text_response(
@@ -425,6 +409,17 @@ impl AnsibleHosted {
         let file = self.0.storage.open_file(self.id(), &path).await?;
         tx.rollback().await?;
         Ok(responses::stored_file_response(file, head_only)?)
+    }
+
+    async fn delete_storage_path_warn(&self, path: &str, message: &str) {
+        if let Err(err) = self
+            .0
+            .storage
+            .delete_file(self.id(), &StoragePath::from(path))
+            .await
+        {
+            warn!(error = %err, path, "{message}");
+        }
     }
 
     async fn cleanup_hosted_replacement_if_unreferenced(
@@ -465,34 +460,20 @@ impl AnsibleHosted {
                 // The old object is no longer referenced and can be retired now.
                 if let Some(previous_path) = previous_path
                     && previous_path != storage_path
-                    && let Err(err) = self
-                        .0
-                        .storage
-                        .delete_file(self.id(), &StoragePath::from(previous_path))
-                        .await
                 {
-                    warn!(
-                        error = %err,
-                        path = previous_path,
-                        "Failed to retire replaced Ansible artifact"
-                    );
+                    self.delete_storage_path_warn(
+                        previous_path,
+                        "Failed to retire replaced Ansible artifact",
+                    )
+                    .await;
                 }
-                let _ = check_tx.rollback().await;
             }
             Ok(_) => {
-                if let Err(err) = self
-                    .0
-                    .storage
-                    .delete_file(self.id(), &StoragePath::from(storage_path))
-                    .await
-                {
-                    warn!(
-                        error = %err,
-                        path = storage_path,
-                        "Failed to clean up rolled back Ansible replacement"
-                    );
-                }
-                let _ = check_tx.rollback().await;
+                self.delete_storage_path_warn(
+                    storage_path,
+                    "Failed to clean up rolled back Ansible replacement",
+                )
+                .await;
             }
             Err(err) => {
                 warn!(
@@ -500,8 +481,39 @@ impl AnsibleHosted {
                     path = storage_path,
                     "Failed to verify Ansible replacement commit; leaving staged path"
                 );
-                let _ = check_tx.rollback().await;
             }
+        }
+        let _ = check_tx.rollback().await;
+    }
+
+    async fn resolve_artifact_storage_path(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        metadata: &AnsibleArtifactMetadata,
+        canonical_path: &str,
+    ) -> Result<String, AnsibleRepositoryError> {
+        let existed =
+            catalog::artifact_exists_in(tx, self.id(), &metadata.project_key(), metadata.version())
+                .await?;
+        if existed && !self.overwrite() {
+            return Err(AnsibleRepositoryError::Conflict(format!(
+                "{}.{} version {} already exists",
+                metadata.namespace(),
+                metadata.name(),
+                metadata.version()
+            )));
+        }
+        let canonical_storage_path = StoragePath::from(canonical_path);
+        let canonical_occupied = !existed
+            && self
+                .0
+                .storage
+                .file_exists(self.id(), &canonical_storage_path)
+                .await?;
+        if existed || canonical_occupied {
+            Ok(fresh_overwrite_path(canonical_path))
+        } else {
+            Ok(canonical_path.to_string())
         }
     }
 
@@ -519,33 +531,9 @@ impl AnsibleHosted {
             &metadata.project_key(),
         )
         .await?;
-        let existed = catalog::artifact_exists_in(
-            &mut tx,
-            self.id(),
-            &metadata.project_key(),
-            metadata.version(),
-        )
-        .await?;
-        if existed && !self.overwrite() {
-            return Err(AnsibleRepositoryError::Conflict(format!(
-                "{}.{} version {} already exists",
-                metadata.namespace(),
-                metadata.name(),
-                metadata.version()
-            )));
-        }
-        let canonical_storage_path = StoragePath::from(canonical_path);
-        let canonical_occupied = !existed
-            && self
-                .0
-                .storage
-                .file_exists(self.id(), &canonical_storage_path)
-                .await?;
-        let storage_path = if existed || canonical_occupied {
-            fresh_overwrite_path(canonical_path)
-        } else {
-            canonical_path.to_string()
-        };
+        let storage_path = self
+            .resolve_artifact_storage_path(&mut tx, metadata, canonical_path)
+            .await?;
         if let Err(err) = super::save_file_hidden_then_move(
             &self.0.storage,
             self.id(),
@@ -575,7 +563,7 @@ impl AnsibleHosted {
                 let _ = tx.rollback().await;
                 self.cleanup_hosted_replacement_if_unreferenced(metadata, &storage_path, None)
                     .await;
-                return Err(map_catalog_error(err));
+                return Err(err.into());
             }
         };
         if let Err(err) = tx.commit().await {
@@ -587,20 +575,37 @@ impl AnsibleHosted {
             .await;
             return Err(err.into());
         }
-        if let Some(previous_path) = recorded.previous_path.as_deref()
-            && let Err(err) = self
-                .0
-                .storage
-                .delete_file(self.id(), &StoragePath::from(previous_path))
-                .await
-        {
-            warn!(
-                error = %err,
-                path = previous_path,
-                "Failed to delete legacy Ansible artifact path"
-            );
+        if let Some(previous_path) = recorded.previous_path.as_deref() {
+            self.delete_storage_path_warn(
+                previous_path,
+                "Failed to delete legacy Ansible artifact path",
+            )
+            .await;
         }
         Ok((recorded.outcome, storage_path))
+    }
+
+    async fn enqueue_publish_webhook(
+        &self,
+        actual_path: String,
+        publisher_id: i32,
+        kind_label: &str,
+    ) {
+        if let Err(err) = webhooks::enqueue_package_path_event(
+            &self.site(),
+            self.id(),
+            WebhookEventType::PackagePublished,
+            actual_path,
+            PackageWebhookActor {
+                user_id: Some(publisher_id),
+                username: None,
+            },
+            false,
+        )
+        .await
+        {
+            warn!(error = %err, kind = kind_label, "Failed to enqueue Ansible publish webhook");
+        }
     }
 
     async fn handle_collection_publish(
@@ -615,74 +620,8 @@ impl AnsibleHosted {
             return Ok(RepoResponse::unauthorized());
         };
         let publisher_id = user.id;
-        let content_type = request
-            .parts
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| {
-                AnsibleRepositoryError::InvalidRequest("missing Content-Type".to_string())
-            })?;
-        if !content_type.starts_with("multipart/form-data") {
-            return Err(AnsibleRepositoryError::InvalidRequest(
-                "expected multipart/form-data".to_string(),
-            ));
-        }
-        let boundary = multer::parse_boundary(content_type)
-            .map_err(|err| AnsibleRepositoryError::InvalidRequest(err.to_string()))?;
-        let max_upload = configured_upload_limit(
-            &request.parts.extensions,
-            MAX_ARTIFACT_BYTES.saturating_mul(2),
-        );
-        let constraints = multer::Constraints::new()
-            .size_limit(multer::SizeLimit::new().whole_stream(max_upload));
-        let mut multipart = multer::Multipart::with_constraints(
-            request.body.into_byte_stream(),
-            boundary,
-            constraints,
-        );
-        let mut staged: Option<StagedArchive> = None;
-        let mut expected_sha: Option<String> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|err| multer_error(err))?
-        {
-            match field.name() {
-                Some("sha256") => {
-                    let value = read_field_text(field, 256).await?;
-                    let trimmed = value.trim();
-                    if !trimmed.is_empty() {
-                        expected_sha = Some(normalize_sha256(trimmed).ok_or_else(|| {
-                            AnsibleRepositoryError::InvalidRequest(
-                                "invalid sha256 field".to_string(),
-                            )
-                        })?);
-                    }
-                }
-                Some("file") => {
-                    let is_base64 = field
-                        .headers()
-                        .get("content-transfer-encoding")
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("base64"));
-                    let mut archive = StagedArchive::create()?;
-                    if is_base64 {
-                        write_base64_field(field, &mut archive).await?;
-                    } else {
-                        write_binary_field(field, &mut archive).await?;
-                    }
-                    archive.finish().await?;
-                    staged = Some(archive);
-                }
-                _ => {}
-            }
-        }
-        let staged = staged.ok_or_else(|| {
-            AnsibleRepositoryError::InvalidRequest(
-                "missing collection archive file field".to_string(),
-            )
-        })?;
+        let base = self.base_url(&request.parts.headers);
+        let (staged, expected_sha) = parse_collection_multipart(request).await?;
         let actual_sha = staged.digest();
         if expected_sha
             .as_deref()
@@ -692,9 +631,7 @@ impl AnsibleHosted {
                 "sha256 does not match collection archive".to_string(),
             ));
         }
-        let parsed = validate_collection_archive_async(staged.path())
-            .await
-            .map_err(map_archive_error)?;
+        let parsed = validate_collection_archive_async(staged.path()).await?;
         let coord = CollectionCoordinate {
             namespace: parsed.namespace.clone(),
             name: parsed.name.clone(),
@@ -721,21 +658,8 @@ impl AnsibleHosted {
                 description.as_deref(),
             )
             .await?;
-        if let Err(err) = webhooks::enqueue_package_path_event(
-            &self.site(),
-            self.id(),
-            WebhookEventType::PackagePublished,
-            actual_path,
-            PackageWebhookActor {
-                user_id: Some(publisher_id),
-                username: None,
-            },
-            false,
-        )
-        .await
-        {
-            warn!(error = %err, "Failed to enqueue Ansible collection publish webhook");
-        }
+        self.enqueue_publish_webhook(actual_path, publisher_id, "collection")
+            .await;
         let status = match &outcome {
             RecordOutcome::Created(_) => StatusCode::ACCEPTED,
             RecordOutcome::Updated(_) => StatusCode::OK,
@@ -743,11 +667,7 @@ impl AnsibleHosted {
         let version_id = match outcome {
             RecordOutcome::Created(version) | RecordOutcome::Updated(version) => version.id,
         };
-        let task_url = format!(
-            "{}/api/v3/imports/collections/{}/",
-            self.base_url(&request.parts.headers),
-            version_id
-        );
+        let task_url = format!("{base}/api/v3/imports/collections/{version_id}/");
         Ok(RepoResponse::Other(
             ResponseBuilder::default()
                 .status(status)
@@ -767,8 +687,7 @@ impl AnsibleHosted {
             return Ok(RepoResponse::unauthorized());
         };
         let publisher_id = user.id;
-        let parsed =
-            parse_ansible_request(&request.path.to_string()).map_err(Self::map_path_error)?;
+        let parsed = parse_ansible_request(&request.path.to_string())?;
         let AnsibleRequest::RoleUpload { coord, version } = parsed else {
             return Ok(RepoResponse::unsupported_method_response(
                 request.parts.method,
@@ -777,24 +696,14 @@ impl AnsibleHosted {
         };
         let upload_limit = configured_upload_limit(&request.parts.extensions, MAX_ARTIFACT_BYTES)
             .min(MAX_ARTIFACT_BYTES);
-        let mut staged = StagedArchive::create()?;
-        let mut stream = request.body.into_byte_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(map_handler_error)?;
-            staged.write(&chunk, upload_limit).await?;
-        }
-        staged.finish().await?;
-        let parsed_archive = validate_role_archive_async(staged.path())
-            .await
-            .map_err(map_archive_error)?;
-        let sha256 = staged.digest();
-        let filename = coord.filename(&version);
+        let staged = stage_role_upload_body(request.body, upload_limit).await?;
+        let parsed_archive = validate_role_archive_async(staged.path()).await?;
         let metadata = AnsibleArtifactMetadata::Role {
             namespace: coord.namespace.clone(),
             name: coord.name.clone(),
             version: version.clone(),
-            filename,
-            sha256,
+            filename: coord.filename(&version),
+            sha256: staged.digest(),
             size: staged.size,
             description: parsed_archive.description.clone(),
             dependencies: parsed_archive.dependencies.clone(),
@@ -809,21 +718,8 @@ impl AnsibleHosted {
                 parsed_archive.description.as_deref(),
             )
             .await?;
-        if let Err(err) = webhooks::enqueue_package_path_event(
-            &self.site(),
-            self.id(),
-            WebhookEventType::PackagePublished,
-            actual_path,
-            PackageWebhookActor {
-                user_id: Some(publisher_id),
-                username: None,
-            },
-            false,
-        )
-        .await
-        {
-            warn!(error = %err, "Failed to enqueue Ansible role publish webhook");
-        }
+        self.enqueue_publish_webhook(actual_path, publisher_id, "role")
+            .await;
         let status = match outcome {
             RecordOutcome::Created(_) => StatusCode::CREATED,
             RecordOutcome::Updated(_) => StatusCode::OK,
@@ -836,6 +732,14 @@ impl AnsibleHosted {
             })),
         ))
     }
+}
+
+fn is_multipart_form_data(content_type: &str) -> bool {
+    content_type.split(';').next().is_some_and(|media_type| {
+        media_type
+            .trim()
+            .eq_ignore_ascii_case("multipart/form-data")
+    })
 }
 
 pub(super) fn configured_upload_limit(extensions: &http::Extensions, fallback: u64) -> u64 {
@@ -859,35 +763,96 @@ pub(super) fn fresh_overwrite_path(canonical_path: &str) -> String {
     }
 }
 
-fn map_handler_error(error: RepositoryHandlerError) -> AnsibleRepositoryError {
-    AnsibleRepositoryError::Other(Box::new(error))
+async fn stage_role_upload_body(
+    body: crate::repository::RepositoryRequestBody,
+    upload_limit: u64,
+) -> Result<StagedArchive, AnsibleRepositoryError> {
+    let mut staged = StagedArchive::create()?;
+    let mut stream = body.into_byte_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        staged.write(&chunk, upload_limit).await?;
+    }
+    staged.finish().await?;
+    Ok(staged)
 }
 
-fn map_catalog_error(error: catalog::AnsibleCatalogError) -> AnsibleRepositoryError {
-    match error {
-        catalog::AnsibleCatalogError::Conflict => {
-            AnsibleRepositoryError::Conflict("artifact version already exists".to_string())
-        }
-        other => {
-            AnsibleRepositoryError::Other(Box::new(crate::error::OtherInternalError::new(other)))
+async fn parse_collection_multipart(
+    request: RepositoryRequest,
+) -> Result<(StagedArchive, Option<String>), AnsibleRepositoryError> {
+    let content_type = request
+        .parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            AnsibleRepositoryError::InvalidRequest("missing Content-Type".to_string())
+        })?;
+    if !is_multipart_form_data(content_type) {
+        return Err(AnsibleRepositoryError::InvalidRequest(
+            "expected multipart/form-data".to_string(),
+        ));
+    }
+    let boundary = multer::parse_boundary(content_type)
+        .map_err(|err| AnsibleRepositoryError::InvalidRequest(err.to_string()))?;
+    let max_upload = configured_upload_limit(
+        &request.parts.extensions,
+        MAX_ARTIFACT_BYTES.saturating_mul(2),
+    );
+    let constraints =
+        multer::Constraints::new().size_limit(multer::SizeLimit::new().whole_stream(max_upload));
+    let mut multipart =
+        multer::Multipart::with_constraints(request.body.into_byte_stream(), boundary, constraints);
+    let mut staged: Option<StagedArchive> = None;
+    let mut expected_sha: Option<String> = None;
+    while let Some(field) = multipart.next_field().await.map_err(multer_error)? {
+        match field.name() {
+            Some("sha256") => {
+                if let Some(sha) = parse_sha256_field(field).await? {
+                    expected_sha = Some(sha);
+                }
+            }
+            Some("file") => {
+                staged = Some(stage_collection_file_field(field).await?);
+            }
+            _ => {}
         }
     }
+    let staged = staged.ok_or_else(|| {
+        AnsibleRepositoryError::InvalidRequest("missing collection archive file field".to_string())
+    })?;
+    Ok((staged, expected_sha))
 }
 
-fn map_archive_error(error: super::archive::ArchiveError) -> AnsibleRepositoryError {
-    match error {
-        super::archive::ArchiveError::TooLarge(message) => {
-            AnsibleRepositoryError::PayloadTooLarge(message)
-        }
-        super::archive::ArchiveError::Malformed(message)
-        | super::archive::ArchiveError::UnsafePath(message)
-        | super::archive::ArchiveError::InvalidMetadata(message) => {
-            AnsibleRepositoryError::InvalidRequest(message)
-        }
-        super::archive::ArchiveError::Io(error) => {
-            AnsibleRepositoryError::Other(Box::new(crate::error::OtherInternalError::new(error)))
-        }
+async fn parse_sha256_field(
+    field: multer::Field<'_>,
+) -> Result<Option<String>, AnsibleRepositoryError> {
+    let value = read_field_text(field, 256).await?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
+    normalize_sha256(trimmed)
+        .map(Some)
+        .ok_or_else(|| AnsibleRepositoryError::InvalidRequest("invalid sha256 field".to_string()))
+}
+
+async fn stage_collection_file_field(
+    field: multer::Field<'_>,
+) -> Result<StagedArchive, AnsibleRepositoryError> {
+    let is_base64 = field
+        .headers()
+        .get("content-transfer-encoding")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("base64"));
+    let mut archive = StagedArchive::create()?;
+    if is_base64 {
+        write_base64_field(field, &mut archive).await?;
+    } else {
+        write_binary_field(field, &mut archive).await?;
+    }
+    archive.finish().await?;
+    Ok(archive)
 }
 
 fn multer_error(error: multer::Error) -> AnsibleRepositoryError {
@@ -928,10 +893,7 @@ async fn write_binary_field(
         .await
         .map_err(|err| AnsibleRepositoryError::InvalidRequest(err.to_string()))?
     {
-        staged
-            .write(&chunk, MAX_ARTIFACT_BYTES)
-            .await
-            .map_err(map_archive_error)?;
+        staged.write(&chunk, MAX_ARTIFACT_BYTES).await?;
     }
     Ok(())
 }
@@ -950,10 +912,8 @@ async fn decode_base64_chunk(
             AnsibleRepositoryError::InvalidRequest(format!("invalid base64 upload content: {err}"))
         })?;
     pending.drain(..usable);
-    staged
-        .write(&decoded, MAX_ARTIFACT_BYTES)
-        .await
-        .map_err(map_archive_error)
+    staged.write(&decoded, MAX_ARTIFACT_BYTES).await?;
+    Ok(())
 }
 
 async fn write_base64_field(
@@ -994,10 +954,7 @@ async fn write_base64_field(
                     "invalid base64 upload content: {err}"
                 ))
             })?;
-        staged
-            .write(&decoded, MAX_ARTIFACT_BYTES)
-            .await
-            .map_err(map_archive_error)?;
+        staged.write(&decoded, MAX_ARTIFACT_BYTES).await?;
     }
     Ok(())
 }
@@ -1066,8 +1023,8 @@ impl Repository for AnsibleHosted {
     ) -> impl std::future::Future<Output = Result<RepoResponse, Self::Error>> + Send {
         let this = self.clone();
         Box::pin(async move {
-            let parsed =
-                parse_ansible_request(&request.path.to_string()).map_err(Self::map_path_error)?;
+            let parsed = parse_ansible_request(&request.path.to_string())
+                .map_err(AnsibleRepositoryError::from)?;
             let response = match parsed {
                 AnsibleRequest::CollectionPublish => {
                     this.handle_collection_publish(request).await?
@@ -1087,8 +1044,8 @@ impl Repository for AnsibleHosted {
     ) -> impl std::future::Future<Output = Result<RepoResponse, Self::Error>> + Send {
         let this = self.clone();
         Box::pin(async move {
-            let parsed =
-                parse_ansible_request(&request.path.to_string()).map_err(Self::map_path_error)?;
+            let parsed = parse_ansible_request(&request.path.to_string())
+                .map_err(AnsibleRepositoryError::from)?;
             let response = match parsed {
                 AnsibleRequest::RoleUpload { .. } => this.handle_role_upload(request).await?,
                 _ => RepoResponse::unsupported_method_response(

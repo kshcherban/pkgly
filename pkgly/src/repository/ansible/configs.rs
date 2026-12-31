@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Default official Galaxy API base URL.
-pub const DEFAULT_GALAXY_URL: &str = "https://galaxy.ansible.com/api/";
+pub const DEFAULT_GALAXY_URL: &str = "https://galaxy.ansible.com/api";
 /// Default metadata cache TTL in seconds (1 hour).
 pub const DEFAULT_METADATA_CACHE_TTL: u64 = 3600;
 

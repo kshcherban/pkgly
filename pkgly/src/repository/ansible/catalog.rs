@@ -559,18 +559,69 @@ pub async fn find_role_project_by_id(
         .await
 }
 
-/// Lists role projects in a repository ordered by key.
-pub async fn list_role_projects(
+/// Lists matching role projects in a repository together with their committed versions.
+pub async fn list_role_projects_with_versions(
     database: &PgPool,
     repository_id: Uuid,
-) -> Result<Vec<DBProject>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT * FROM projects WHERE repository_id=$1 AND scope='role' \
+    owner_filter: Option<&str>,
+    name_filter: Option<&str>,
+) -> Result<Vec<(DBProject, Vec<LoadedVersion>)>, sqlx::Error> {
+    let projects: Vec<DBProject> = sqlx::query_as(
+        "SELECT * FROM projects \
+         WHERE repository_id = $1 AND scope = 'role' \
+           AND ($2::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key) FROM 6), '.', 1) = LOWER($2)) \
+           AND ($3::text IS NULL OR SPLIT_PART(SUBSTRING(LOWER(key) FROM 6), '.', 2) = LOWER($3)) \
          ORDER BY LOWER(key)",
     )
     .bind(repository_id)
+    .bind(owner_filter)
+    .bind(name_filter)
     .fetch_all(database)
-    .await
+    .await?;
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let project_ids: Vec<Uuid> = projects.iter().map(|project| project.id).collect();
+    let rows: Vec<DBProjectVersion> = sqlx::query_as(
+        "SELECT * FROM project_versions \
+         WHERE project_id = ANY($1) \
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(&project_ids)
+    .fetch_all(database)
+    .await?;
+
+    let mut versions_by_project: std::collections::HashMap<Uuid, Vec<DBProjectVersion>> =
+        std::collections::HashMap::with_capacity(projects.len());
+    for row in rows {
+        versions_by_project
+            .entry(row.project_id)
+            .or_default()
+            .push(row);
+    }
+
+    let mut entries = Vec::with_capacity(projects.len());
+    for project in projects {
+        let Some(project_rows) = versions_by_project.remove(&project.id) else {
+            continue;
+        };
+        let versions: Vec<LoadedVersion> = project_rows
+            .into_iter()
+            .filter_map(|version| {
+                let metadata = parse_version_metadata(&version)?;
+                Some(LoadedVersion {
+                    project: project.clone(),
+                    version,
+                    metadata,
+                })
+            })
+            .collect();
+        if !versions.is_empty() {
+            entries.push((project, versions));
+        }
+    }
+    Ok(entries)
 }
 
 /// Parses the role identity from a role project key.
