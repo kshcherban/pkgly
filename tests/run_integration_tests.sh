@@ -68,6 +68,7 @@ TEST_SUITES:
     helm        Run Helm integration tests
     nuget       Run NuGet integration tests
     terraform   Run Terraform provider repository integration tests
+    ansible     Run Ansible Galaxy role and collection integration tests
     web_refresh Run web route refresh integration tests
     access_logs Run HTTP access log enrichment integration tests
     security    Run security hardening integration tests
@@ -130,12 +131,12 @@ while [[ $# -gt 0 ]]; do
             STOP=0
             shift
             ;;
-        maven|npm|docker|s3|docker_proxy|python|python_virtual|php|ruby|go|debian|cargo|helm|nuget|terraform|web_refresh|access_logs|security|storage_deletion|mcp)
+        maven|npm|docker|s3|docker_proxy|python|python_virtual|php|ruby|go|debian|cargo|helm|nuget|terraform|ansible|web_refresh|access_logs|security|storage_deletion|mcp)
             TEST_SUITES+=("$1")
             shift
             ;;
         all)
-            TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform web_refresh access_logs security storage_deletion mcp)
+            TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform ansible web_refresh access_logs security storage_deletion mcp)
             shift
             ;;
         *)
@@ -148,7 +149,7 @@ done
 
 # Default to all tests if none specified
 if [ ${#TEST_SUITES[@]} -eq 0 ]; then
-    TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform web_refresh access_logs security storage_deletion mcp)
+    TEST_SUITES=(maven npm docker s3 docker_proxy python python_virtual php ruby go debian cargo helm nuget terraform ansible web_refresh access_logs security storage_deletion mcp)
 fi
 
 # Enable verbose mode

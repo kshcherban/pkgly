@@ -1,8 +1,11 @@
 // ABOUTME: Proxies Python package indexes and caches distribution files.
 // ABOUTME: Streams upstream project indexes to virtual repositories for merging.
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 
+use bytes::Bytes;
 use chrono::Utc;
+use futures::StreamExt;
 use http::{StatusCode, request::Parts};
 use nr_core::{
     database::entities::repository::{DBRepository, DBRepositoryConfig},
@@ -13,11 +16,12 @@ use nr_core::{
         proxy_url::ProxyURL,
     },
     storage::StoragePath,
+    utils::base64_utils,
 };
-use nr_storage::{DynStorage, FileContent, Storage};
+use nr_storage::{DynStorage, FileContent, FileType, Storage, StorageFile, meta::RepositoryMeta};
 use parking_lot::{RwLock, RwLockReadGuard};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
@@ -25,8 +29,90 @@ use uuid::Uuid;
 use super::{
     PythonRepositoryError, VirtualRepositoryBasePath,
     configs::{PythonProxyConfig, PythonProxyRoute, PythonRepositoryConfigType},
-    utils::normalize_package_name,
+    utils::{html_escape, normalize_package_name},
 };
+
+const SIMPLE_INDEX_CACHE_PREFIX: &str = ".simple-index-cache";
+const SIMPLE_INDEX_HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+const SIMPLE_INDEX_JSON_CONTENT_TYPE: &str = "application/vnd.pypi.simple.v1+json";
+const MAX_SIMPLE_INDEX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const META_UPSTREAM_URL: &str = "upstream_url";
+const META_CONTENT_TYPE: &str = "content_type";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimpleIndexKind {
+    Root,
+    Package(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimpleIndexFormat {
+    Html,
+    Json,
+}
+
+impl SimpleIndexFormat {
+    fn from_content_type(content_type: Option<&str>) -> Option<Self> {
+        let media_type = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+        if media_type == "text/html" || media_type == "application/vnd.pypi.simple.v1+html" {
+            Some(Self::Html)
+        } else if media_type == SIMPLE_INDEX_JSON_CONTENT_TYPE || media_type == "application/json" {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
+
+    fn preferred_from_accept(accept: Option<&str>) -> Self {
+        let Some(accept) = accept else {
+            return Self::Html;
+        };
+        let mut json_q: Option<f32> = None;
+        let mut html_q: Option<f32> = None;
+        for part in accept.split(',') {
+            let mut segments = part.split(';').map(str::trim);
+            let Some(media_type) = segments.next() else {
+                continue;
+            };
+            let q = segments
+                .find_map(|param| {
+                    let (k, v) = param.split_once('=')?;
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        v.trim().parse::<f32>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(1.0);
+            if media_type.eq_ignore_ascii_case(SIMPLE_INDEX_JSON_CONTENT_TYPE) {
+                json_q = Some(json_q.map_or(q, |prev| prev.max(q)));
+            } else if media_type.eq_ignore_ascii_case("text/html")
+                || media_type.eq_ignore_ascii_case("application/vnd.pypi.simple.v1+html")
+            {
+                html_q = Some(html_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+        match (json_q, html_q) {
+            (Some(jq), Some(hq)) if jq > hq => Self::Json,
+            (Some(jq), None) if jq > 0.0 => Self::Json,
+            _ => Self::Html,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Json => "json",
+        }
+    }
+
+    fn default_content_type(self) -> &'static str {
+        match self {
+            Self::Html => SIMPLE_INDEX_HTML_CONTENT_TYPE,
+            Self::Json => SIMPLE_INDEX_JSON_CONTENT_TYPE,
+        }
+    }
+}
 
 /// Final upstream URL used to resolve links in a streamed project index.
 #[derive(Clone)]
@@ -243,15 +329,17 @@ impl PythonProxy {
         path: &StoragePath,
         base_path: &str,
         query: Option<&str>,
+        accept: Option<&str>,
         include_body: bool,
         virtual_index: bool,
     ) -> Result<Option<RepoResponse>, PythonRepositoryError> {
-        use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+        use http::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE};
 
         let routes = {
             let guard = self.routes();
             guard.clone()
         };
+        let index_kind = parse_simple_index_kind(path);
         let mut upstream_failed = false;
         for route in routes.iter() {
             let Some(url) = build_url(&route.url, path.clone(), query) else {
@@ -269,7 +357,9 @@ impl PythonProxy {
                         // fall through to GET below
                     }
                     Ok(response) => {
-                        if response.status().is_client_error() {
+                        if response.status().is_server_error() {
+                            upstream_failed = true;
+                        } else if response.status().is_client_error() {
                             continue;
                         }
                         warn!(
@@ -280,6 +370,7 @@ impl PythonProxy {
                         continue;
                     }
                     Err(err) => {
+                        upstream_failed = true;
                         warn!(%url, error = %err, "Failed head request for python proxy");
                         continue;
                     }
@@ -288,10 +379,10 @@ impl PythonProxy {
 
             let mut upstream_request = self.0.client.get(url.clone());
             if virtual_index {
-                upstream_request = upstream_request.header(
-                    http::header::ACCEPT,
-                    "application/vnd.pypi.simple.v1+html, text/html",
-                );
+                upstream_request = upstream_request
+                    .header(ACCEPT, "application/vnd.pypi.simple.v1+html, text/html");
+            } else if let Some(accept) = accept {
+                upstream_request = upstream_request.header(ACCEPT, accept);
             }
             match crate::utils::upstream::send(&self.0.client, upstream_request).await {
                 Ok(response) => {
@@ -306,8 +397,25 @@ impl PythonProxy {
                             value.eq_ignore_ascii_case("text/html")
                                 || value.eq_ignore_ascii_case("application/vnd.pypi.simple.v1+html")
                         }) {
-                            let upstream = UpstreamProjectIndex(response.url().clone());
-                            let body = axum::body::Body::from_stream(response.bytes_stream());
+                            let upstream_url = response.url().clone();
+                            let upstream = UpstreamProjectIndex(upstream_url.clone());
+                            let content_type = response
+                                .headers()
+                                .get(CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body = if let Some(kind) = index_kind.clone() {
+                                stream_and_cache_virtual_index(
+                                    response,
+                                    self.storage(),
+                                    self.id(),
+                                    kind,
+                                    upstream_url,
+                                    content_type,
+                                )
+                            } else {
+                                axum::body::Body::from_stream(response.bytes_stream())
+                            };
                             return Ok(Some(RepoResponse::Other(
                                 ResponseBuilder::ok().extension(upstream).body(body),
                             )));
@@ -333,37 +441,42 @@ impl PythonProxy {
                                     crate::error::OtherInternalError::new(err),
                                 ))
                             })?;
+                            let content_type_str =
+                                headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+                            if let (Some(kind), Some(format)) = (
+                                index_kind.as_ref(),
+                                SimpleIndexFormat::from_content_type(content_type_str),
+                            ) {
+                                save_cached_simple_index(
+                                    &self.storage(),
+                                    self.id(),
+                                    kind,
+                                    format,
+                                    body.clone(),
+                                    &url,
+                                    content_type_str,
+                                )
+                                .await;
+                            }
                             let mut builder = ResponseBuilder::default().status(status);
                             if let Some(content_type) = headers.get(CONTENT_TYPE) {
                                 builder = builder.header(CONTENT_TYPE, content_type.clone());
                             }
-                            let mut body_vec = body.to_vec();
-                            if let Some(content_type) = headers.get(CONTENT_TYPE) {
-                                if let Ok(content_type) = content_type.to_str() {
-                                    if content_type.starts_with("text/html") {
-                                        if let Some(rewritten) =
-                                            rewrite_simple_html(&body_vec, base_path, &url)
-                                        {
-                                            body_vec = rewritten;
-                                        }
-                                    } else if content_type.contains("application/vnd.pypi.simple")
-                                        || content_type.contains("application/json")
-                                    {
-                                        if let Some(rewritten) =
-                                            rewrite_simple_json(&body_vec, base_path, &url)
-                                        {
-                                            body_vec = rewritten;
-                                        }
-                                    }
-                                }
-                            }
+                            let body_vec = rewrite_index_body(
+                                &body,
+                                SimpleIndexFormat::from_content_type(content_type_str),
+                                base_path,
+                                &url,
+                            );
                             builder = builder.header(CONTENT_LENGTH, body_vec.len().to_string());
                             return Ok(Some(RepoResponse::Other(builder.body(body_vec))));
                         } else {
                             return Ok(Some(build_head_response(response)));
                         }
                     }
-                    if response.status().is_client_error() {
+                    if response.status().is_server_error() {
+                        upstream_failed = true;
+                    } else if response.status().is_client_error() {
                         continue;
                     }
                     warn!(
@@ -376,6 +489,21 @@ impl PythonProxy {
                     upstream_failed = true;
                     warn!(%url, error = %err, "Failed to reach python proxy upstream");
                 }
+            }
+        }
+        if upstream_failed {
+            if let Some(fallback) = fallback_simple_index(
+                &self.storage(),
+                self.id(),
+                path,
+                base_path,
+                accept,
+                include_body,
+                virtual_index,
+            )
+            .await?
+            {
+                return Ok(Some(fallback));
             }
         }
         if virtual_index && upstream_failed {
@@ -468,6 +596,12 @@ impl Repository for PythonProxy {
             }
 
             let base_path = request_repository_base(&request.parts, this.base_repository_path());
+            let accept = request
+                .parts
+                .headers
+                .get(http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let virtual_index = request
                 .parts
                 .extensions
@@ -477,7 +611,14 @@ impl Repository for PythonProxy {
 
             if path.is_directory() {
                 if let Some(response) = this
-                    .proxy_passthrough(&path, &base_path, query.as_deref(), true, virtual_index)
+                    .proxy_passthrough(
+                        &path,
+                        &base_path,
+                        query.as_deref(),
+                        accept.as_deref(),
+                        true,
+                        virtual_index,
+                    )
                     .await?
                 {
                     return Ok(response);
@@ -512,7 +653,14 @@ impl Repository for PythonProxy {
             }
 
             if let Some(response) = this
-                .proxy_passthrough(&path, &base_path, query.as_deref(), true, false)
+                .proxy_passthrough(
+                    &path,
+                    &base_path,
+                    query.as_deref(),
+                    accept.as_deref(),
+                    true,
+                    false,
+                )
                 .await?
             {
                 return Ok(response);
@@ -549,11 +697,24 @@ impl Repository for PythonProxy {
             }
 
             let base_path = request_repository_base(&request.parts, this.base_repository_path());
+            let accept = request
+                .parts
+                .headers
+                .get(http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let path = request.path;
 
             if path.is_directory() {
                 if let Some(response) = this
-                    .proxy_passthrough(&path, &base_path, query.as_deref(), false, false)
+                    .proxy_passthrough(
+                        &path,
+                        &base_path,
+                        query.as_deref(),
+                        accept.as_deref(),
+                        false,
+                        false,
+                    )
                     .await?
                 {
                     return Ok(response);
@@ -604,7 +765,14 @@ impl Repository for PythonProxy {
             }
 
             if let Some(response) = this
-                .proxy_passthrough(&path, &base_path, query.as_deref(), false, false)
+                .proxy_passthrough(
+                    &path,
+                    &base_path,
+                    query.as_deref(),
+                    accept.as_deref(),
+                    false,
+                    false,
+                )
                 .await?
             {
                 return Ok(response);
@@ -752,6 +920,437 @@ fn cache_path_for_python_proxy(path: &StoragePath) -> Option<StoragePath> {
     None
 }
 
+fn parse_simple_index_kind(path: &StoragePath) -> Option<SimpleIndexKind> {
+    if !path.is_directory() {
+        return None;
+    }
+    let components: Vec<String> = path
+        .clone()
+        .into_iter()
+        .map(|component| component.to_string())
+        .filter(|component| !component.is_empty())
+        .collect();
+    match components.as_slice() {
+        [first] if first == "simple" => Some(SimpleIndexKind::Root),
+        [first, package] if first == "simple" => Some(SimpleIndexKind::Package(package.clone())),
+        _ => None,
+    }
+}
+
+fn simple_index_cache_path(kind: &SimpleIndexKind, format: SimpleIndexFormat) -> StoragePath {
+    let ext = format.extension();
+    match kind {
+        SimpleIndexKind::Root => {
+            StoragePath::from(format!("{SIMPLE_INDEX_CACHE_PREFIX}/root.{ext}"))
+        }
+        SimpleIndexKind::Package(package) => {
+            let normalized = normalize_package_name(package);
+            StoragePath::from(format!(
+                "{SIMPLE_INDEX_CACHE_PREFIX}/packages/{normalized}.{ext}"
+            ))
+        }
+    }
+}
+
+fn is_python_distribution_file(file_name: &str) -> bool {
+    PYTHON_PROXY_SUFFIXES
+        .iter()
+        .any(|suffix| file_name.ends_with(suffix))
+}
+
+fn base64_to_hex(base64_hash: &str) -> Option<String> {
+    let bytes = base64_utils::decode(base64_hash).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn rewrite_index_body(
+    raw: &[u8],
+    format: Option<SimpleIndexFormat>,
+    base_path: &str,
+    upstream_url: &Url,
+) -> Vec<u8> {
+    let rewritten = match format {
+        Some(SimpleIndexFormat::Html) => rewrite_simple_html(raw, base_path, upstream_url),
+        Some(SimpleIndexFormat::Json) => rewrite_simple_json(raw, base_path, upstream_url),
+        None => None,
+    };
+    rewritten.unwrap_or_else(|| raw.to_vec())
+}
+
+fn stream_and_cache_virtual_index(
+    response: reqwest::Response,
+    storage: DynStorage,
+    repository_id: Uuid,
+    kind: SimpleIndexKind,
+    upstream_url: Url,
+    content_type: Option<String>,
+) -> axum::body::Body {
+    struct StreamCacheState<S> {
+        stream: S,
+        storage: DynStorage,
+        repository_id: Uuid,
+        kind: SimpleIndexKind,
+        upstream_url: Url,
+        content_type: Option<String>,
+        buf: Vec<u8>,
+        overflow: bool,
+        finished: bool,
+    }
+
+    let state = StreamCacheState {
+        stream: response.bytes_stream(),
+        storage,
+        repository_id,
+        kind,
+        upstream_url,
+        content_type,
+        buf: Vec::new(),
+        overflow: false,
+        finished: false,
+    };
+
+    let body_stream = futures::stream::unfold(state, |mut state| async move {
+        if state.finished {
+            return None;
+        }
+        match state.stream.next().await {
+            Some(Ok(chunk)) => {
+                if !state.overflow {
+                    if state.buf.len().saturating_add(chunk.len()) <= MAX_SIMPLE_INDEX_CACHE_BYTES {
+                        state.buf.extend_from_slice(&chunk);
+                    } else {
+                        state.overflow = true;
+                        state.buf.clear();
+                    }
+                }
+                Some((Ok::<Bytes, reqwest::Error>(chunk), state))
+            }
+            Some(Err(err)) => {
+                state.finished = true;
+                Some((Err(err), state))
+            }
+            None => {
+                state.finished = true;
+                if !state.overflow && !state.buf.is_empty() {
+                    save_cached_simple_index(
+                        &state.storage,
+                        state.repository_id,
+                        &state.kind,
+                        SimpleIndexFormat::Html,
+                        Bytes::from(std::mem::take(&mut state.buf)),
+                        &state.upstream_url,
+                        state.content_type.as_deref(),
+                    )
+                    .await;
+                }
+                None
+            }
+        }
+    });
+
+    axum::body::Body::from_stream(body_stream)
+}
+
+async fn save_cached_simple_index(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    kind: &SimpleIndexKind,
+    format: SimpleIndexFormat,
+    body: Bytes,
+    upstream_url: &Url,
+    content_type: Option<&str>,
+) {
+    let cache_path = simple_index_cache_path(kind, format);
+    if let Err(err) = storage
+        .save_file(repository_id, FileContent::Bytes(body), &cache_path)
+        .await
+    {
+        warn!(?err, ?cache_path, "Failed to cache python simple index");
+        return;
+    }
+
+    let mut meta = RepositoryMeta::default();
+    meta.insert(META_UPSTREAM_URL, upstream_url.to_string());
+    meta.insert(
+        META_CONTENT_TYPE,
+        content_type.unwrap_or_else(|| format.default_content_type()),
+    );
+    if let Err(err) = storage
+        .put_repository_meta(repository_id, &cache_path, meta)
+        .await
+    {
+        warn!(
+            ?err,
+            ?cache_path,
+            "Failed to persist python simple index metadata"
+        );
+    }
+}
+
+async fn load_cached_simple_index(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    kind: &SimpleIndexKind,
+    format: SimpleIndexFormat,
+    base_path: &str,
+    include_body: bool,
+    virtual_index: bool,
+) -> Result<Option<RepoResponse>, PythonRepositoryError> {
+    use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+
+    let cache_path = simple_index_cache_path(kind, format);
+    let Some(StorageFile::File { meta, content }) =
+        storage.open_file(repository_id, &cache_path).await?
+    else {
+        return Ok(None);
+    };
+
+    let size_hint = usize::try_from(meta.file_type().file_size).unwrap_or(0);
+    let raw = content.read_to_vec(size_hint).await.map_err(|err| {
+        PythonRepositoryError::Other(Box::new(crate::error::OtherInternalError::new(err)))
+    })?;
+
+    let repo_meta = storage
+        .get_repository_meta(repository_id, &cache_path)
+        .await
+        .ok()
+        .flatten();
+    let content_type = repo_meta
+        .as_ref()
+        .and_then(|m| m.get(META_CONTENT_TYPE))
+        .unwrap_or_else(|| format.default_content_type())
+        .to_string();
+    let upstream_url = repo_meta
+        .as_ref()
+        .and_then(|m| m.get(META_UPSTREAM_URL))
+        .and_then(|value| Url::parse(value).ok());
+
+    if virtual_index {
+        let mut builder = ResponseBuilder::ok()
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, raw.len().to_string());
+        if let Some(url) = upstream_url {
+            builder = builder.extension(UpstreamProjectIndex(url));
+        }
+        let response = if include_body {
+            builder.body(raw)
+        } else {
+            builder.empty()
+        };
+        return Ok(Some(RepoResponse::Other(response)));
+    }
+
+    let body = match upstream_url {
+        Some(ref url) => rewrite_index_body(&raw, Some(format), base_path, url),
+        None => raw,
+    };
+    let builder = ResponseBuilder::ok()
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, body.len().to_string());
+    let response = if include_body {
+        builder.body(body)
+    } else {
+        builder.empty()
+    };
+    Ok(Some(RepoResponse::Other(response)))
+}
+
+async fn synthesize_root_simple_index(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    format: SimpleIndexFormat,
+) -> Result<Option<Vec<u8>>, PythonRepositoryError> {
+    let Some(entries) = storage
+        .stream_directory(repository_id, &StoragePath::from("packages/"))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let items = nr_storage::collect_directory_stream(entries).await?;
+    let mut packages = BTreeSet::new();
+    for item in items {
+        let name = item.name();
+        if item.file_type().is_directory() && !name.starts_with('.') {
+            packages.insert(name.to_string());
+        }
+    }
+    if packages.is_empty() {
+        return Ok(None);
+    }
+
+    let body = match format {
+        SimpleIndexFormat::Html => {
+            let mut html = String::from(
+                "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <meta name=\"pypi:repository-version\" content=\"1.1\">\n    <title>Simple index</title>\n  </head>\n  <body>\n",
+            );
+            for package in packages {
+                let escaped = html_escape(&package);
+                html.push_str(&format!("    <a href=\"{escaped}/\">{escaped}</a><br/>\n"));
+            }
+            html.push_str("  </body>\n</html>\n");
+            html.into_bytes()
+        }
+        SimpleIndexFormat::Json => {
+            let projects: Vec<Value> = packages
+                .into_iter()
+                .map(|name| json!({ "name": name }))
+                .collect();
+            let payload = json!({
+                "meta": { "api-version": "1.1" },
+                "projects": projects,
+            });
+            serde_json::to_vec(&payload)?
+        }
+    };
+    Ok(Some(body))
+}
+
+async fn synthesize_package_simple_index(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    package: &str,
+    format: SimpleIndexFormat,
+) -> Result<Option<Vec<u8>>, PythonRepositoryError> {
+    let normalized = normalize_package_name(package);
+    let package_dir = StoragePath::from(format!("packages/{normalized}/"));
+    let Some(entries) = storage
+        .stream_directory(repository_id, &package_dir)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let items = nr_storage::collect_directory_stream(entries).await?;
+    let mut files: Vec<(String, Option<String>)> = items
+        .iter()
+        .filter_map(|item| {
+            let FileType::File(file_meta) = item.file_type() else {
+                return None;
+            };
+            let name = item.name();
+            if name.starts_with('.')
+                || name.ends_with(".nr-meta")
+                || !is_python_distribution_file(name)
+            {
+                return None;
+            }
+            let sha256 = file_meta
+                .file_hash
+                .sha2_256
+                .as_deref()
+                .and_then(base64_to_hex);
+            Some((name.to_string(), sha256))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if files.is_empty() {
+        return Ok(None);
+    }
+
+    let body = match format {
+        SimpleIndexFormat::Html => {
+            let escaped_pkg = html_escape(&normalized);
+            let mut html = format!(
+                "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <meta name=\"pypi:repository-version\" content=\"1.1\">\n    <title>Links for {escaped_pkg}</title>\n  </head>\n  <body>\n    <h1>Links for {escaped_pkg}</h1>\n"
+            );
+            for (file_name, sha256) in files {
+                let mut href = format!("../../packages/{normalized}/{file_name}");
+                if let Some(hex) = sha256 {
+                    href.push_str("#sha256=");
+                    href.push_str(&hex);
+                }
+                html.push_str(&format!(
+                    "    <a href=\"{}\">{}</a><br/>\n",
+                    html_escape(&href),
+                    html_escape(&file_name)
+                ));
+            }
+            html.push_str("  </body>\n</html>\n");
+            html.into_bytes()
+        }
+        SimpleIndexFormat::Json => {
+            let json_files: Vec<Value> = files
+                .into_iter()
+                .map(|(file_name, sha256)| {
+                    let hashes = match sha256 {
+                        Some(hex) => json!({ "sha256": hex }),
+                        None => json!({}),
+                    };
+                    json!({
+                        "filename": file_name,
+                        "url": format!("../../packages/{normalized}/{file_name}"),
+                        "hashes": hashes,
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "meta": { "api-version": "1.1" },
+                "name": normalized,
+                "files": json_files,
+            });
+            serde_json::to_vec(&payload)?
+        }
+    };
+    Ok(Some(body))
+}
+
+async fn fallback_simple_index(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    path: &StoragePath,
+    base_path: &str,
+    accept: Option<&str>,
+    include_body: bool,
+    virtual_index: bool,
+) -> Result<Option<RepoResponse>, PythonRepositoryError> {
+    use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+
+    let Some(kind) = parse_simple_index_kind(path) else {
+        return Ok(None);
+    };
+    let format = if virtual_index {
+        SimpleIndexFormat::Html
+    } else {
+        SimpleIndexFormat::preferred_from_accept(accept)
+    };
+
+    if let Some(cached) = load_cached_simple_index(
+        storage,
+        repository_id,
+        &kind,
+        format,
+        base_path,
+        include_body,
+        virtual_index,
+    )
+    .await?
+    {
+        return Ok(Some(cached));
+    }
+
+    let synthesized = match &kind {
+        SimpleIndexKind::Root => {
+            synthesize_root_simple_index(storage, repository_id, format).await?
+        }
+        SimpleIndexKind::Package(pkg) => {
+            synthesize_package_simple_index(storage, repository_id, pkg, format).await?
+        }
+    };
+
+    let Some(body) = synthesized else {
+        return Ok(None);
+    };
+    let builder = ResponseBuilder::ok()
+        .header(CONTENT_TYPE, format.default_content_type())
+        .header(CONTENT_LENGTH, body.len().to_string());
+    let response = if include_body {
+        builder.body(body)
+    } else {
+        builder.empty()
+    };
+    Ok(Some(RepoResponse::Other(response)))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -792,27 +1391,22 @@ fn rewrite_simple_json(body: &[u8], base_path: &str, upstream_base: &Url) -> Opt
 }
 
 fn rewrite_json_value(value: &mut Value, normalized_base: &str, upstream_base: &Url) {
-    match value {
-        Value::String(s) => {
-            if let Some(resolved) = resolve_upstream_link(s, upstream_base) {
-                *s = build_local_url(&resolved, normalized_base);
-            } else if let Some(rewritten) =
-                rewrite_known_host_url(s, normalized_base, upstream_base)
-            {
-                *s = rewritten;
-            }
+    let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for file in files {
+        let Some(url_field) = file.get_mut("url") else {
+            continue;
+        };
+        let Some(raw) = url_field.as_str() else {
+            continue;
+        };
+        if let Some(resolved) = resolve_upstream_link(raw, upstream_base) {
+            *url_field = Value::String(build_local_url(&resolved, normalized_base));
+        } else if let Some(rewritten) = rewrite_known_host_url(raw, normalized_base, upstream_base)
+        {
+            *url_field = Value::String(rewritten);
         }
-        Value::Array(items) => {
-            for item in items {
-                rewrite_json_value(item, normalized_base, upstream_base);
-            }
-        }
-        Value::Object(map) => {
-            for value in map.values_mut() {
-                rewrite_json_value(value, normalized_base, upstream_base);
-            }
-        }
-        _ => {}
     }
 }
 

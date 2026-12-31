@@ -543,3 +543,53 @@ async fn open_content_preserves_path_checks_without_generating_a_sidecar() -> an
     assert_eq!(std::fs::read_dir(root)?.count(), 1);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn move_and_delete_hidden_staging_files_skip_sidecar_meta_cleanup() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let storage =
+        <LocalStorageFactory as StaticStorageFactory>::create_storage_from_config(StorageConfig {
+            storage_config: StorageConfigInner::test_config(),
+            type_config: StorageTypeConfig::Local(LocalConfig {
+                path: temp.path().to_path_buf(),
+            }),
+        })
+        .await?;
+    let repository = Uuid::new_v4();
+    let root = temp.path().join(repository.to_string());
+    let staging = StoragePath::from("cache/archive.tar.gz.stage.nr-meta");
+    let final_path = StoragePath::from("cache/archive.tar.gz");
+
+    storage
+        .save_file(
+            repository,
+            FileContent::Content(b"payload".to_vec()),
+            &staging,
+        )
+        .await?;
+    // If LocalStorage tries to delete a sidecar for a hidden `.nr-meta` file,
+    // `remove_file` on this directory will fail with EISDIR.
+    let bogus_meta_for_staging = root.join("cache/archive.tar.gz.stage.nr-meta.nr-meta");
+    std::fs::create_dir_all(&bogus_meta_for_staging)?;
+
+    assert!(storage.move_file(repository, &staging, &final_path).await?);
+    assert!(root.join("cache/archive.tar.gz").exists());
+    assert!(!root.join("cache/archive.tar.gz.stage.nr-meta").exists());
+    assert!(storage.open_file(repository, &final_path).await?.is_some());
+
+    let orphan = StoragePath::from("cache/orphan.stage.nr-meta");
+    storage
+        .save_file(
+            repository,
+            FileContent::Content(b"orphan".to_vec()),
+            &orphan,
+        )
+        .await?;
+    let bogus_meta_for_orphan = root.join("cache/orphan.stage.nr-meta.nr-meta");
+    std::fs::create_dir_all(&bogus_meta_for_orphan)?;
+
+    assert!(storage.delete_file(repository, &orphan).await?);
+    assert!(!root.join("cache/orphan.stage.nr-meta").exists());
+    Ok(())
+}

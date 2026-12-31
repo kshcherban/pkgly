@@ -149,6 +149,8 @@ enum SearchReindexKind {
     RubyHosted,
     TerraformHosted,
     TerraformProxy,
+    AnsibleHosted,
+    AnsibleProxy,
 }
 
 impl From<SearchReindexKind> for ReindexKind {
@@ -173,6 +175,8 @@ impl From<SearchReindexKind> for ReindexKind {
             SearchReindexKind::RubyHosted => ReindexKind::RubyHosted,
             SearchReindexKind::TerraformHosted => ReindexKind::TerraformHosted,
             SearchReindexKind::TerraformProxy => ReindexKind::TerraformProxy,
+            SearchReindexKind::AnsibleHosted => ReindexKind::AnsibleHosted,
+            SearchReindexKind::AnsibleProxy => ReindexKind::AnsibleProxy,
         }
     }
 }

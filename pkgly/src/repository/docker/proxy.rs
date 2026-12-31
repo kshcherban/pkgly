@@ -16,6 +16,7 @@
 //!   retry with short, bounded backoff.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     pin::Pin,
     sync::{
@@ -55,7 +56,11 @@ use tracing::{info, instrument, warn};
 use url::Url;
 use uuid::Uuid;
 
-use super::{DockerError, metadata::docker_package_key, types::MediaType};
+use super::{
+    DockerError,
+    metadata::{collect_manifest_entries, docker_package_key},
+    types::MediaType,
+};
 use crate::repository::docker::DockerRegistryConfigType;
 use crate::{
     app::Pkgly,
@@ -958,11 +963,7 @@ impl DockerProxy {
         query: Option<&str>,
         accept: Option<&str>,
     ) -> Result<RepoResponse, DockerError> {
-        let path = match query {
-            Some(q) => format!("/v2/_catalog?{q}"),
-            None => "/v2/_catalog".to_string(),
-        };
-        proxy_passthrough(self.upstream(), &path, accept).await
+        proxy_catalog_or_cached(self.upstream(), &self.0.storage, self.id(), query, accept).await
     }
 
     async fn proxy_tags(
@@ -971,12 +972,15 @@ impl DockerProxy {
         query: Option<&str>,
         accept: Option<&str>,
     ) -> Result<RepoResponse, DockerError> {
-        let upstream_repo = upstream_image_name(repository_name, self.upstream());
-        let upstream_path = match query {
-            Some(q) => format!("/v2/{upstream_repo}/tags/list?{q}"),
-            None => format!("/v2/{upstream_repo}/tags/list"),
-        };
-        proxy_passthrough(self.upstream(), &upstream_path, accept).await
+        proxy_tags_or_cached(
+            self.upstream(),
+            &self.0.storage,
+            self.id(),
+            repository_name,
+            query,
+            accept,
+        )
+        .await
     }
     pub async fn load(
         repository: nr_core::database::entities::repository::DBRepository,
@@ -1293,7 +1297,19 @@ async fn revalidate_manifest_tag(
 
     let upstream_repo = upstream_image_name(repository_name, upstream);
     let path = format!("/v2/{}/manifests/{}", upstream_repo, reference);
-    let head = upstream.fetch(&path, Some(MODERN_UPSTREAM_ACCEPT)).await?;
+    let head = match upstream.fetch(&path, Some(MODERN_UPSTREAM_ACCEPT)).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(
+                %reference,
+                repository = repository_name,
+                upstream_path = %path,
+                %err,
+                "Failed to revalidate Docker tag manifest against upstream; serving cached manifest"
+            );
+            return Ok(RevalidationOutcome::Unchanged(cached));
+        }
+    };
     if head.status() == StatusCode::NOT_FOUND {
         // Upstream tag disappeared; drop cache so next request triggers 404.
         let _ = storage.delete_file(repository_id, manifest_path).await;
@@ -1312,7 +1328,7 @@ async fn revalidate_manifest_tag(
     }
 
     // Upstream moved; fetch the new manifest and cache it.
-    let refreshed = download_manifest_from_upstream(
+    let refreshed = match download_manifest_from_upstream(
         upstream,
         storage,
         repository_id,
@@ -1322,7 +1338,20 @@ async fn revalidate_manifest_tag(
         manifest_path,
         indexer,
     )
-    .await?;
+    .await
+    {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            warn!(
+                %reference,
+                repository = repository_name,
+                upstream_path = %path,
+                %err,
+                "Failed to refresh Docker tag manifest from upstream; serving cached manifest"
+            );
+            return Ok(RevalidationOutcome::Unchanged(cached));
+        }
+    };
 
     save_manifest_meta(storage, repository_id, manifest_path, &refreshed.digest).await?;
     Ok(RevalidationOutcome::Refetched(refreshed))
@@ -1784,6 +1813,146 @@ async fn proxy_passthrough(
     }
 
     Ok(RepoResponse::Other(builder.body(Body::from(body))))
+}
+
+fn is_digest_reference(candidate: &str) -> bool {
+    let Some((algorithm, value)) = candidate.split_once(':') else {
+        return false;
+    };
+    !algorithm.is_empty() && !value.is_empty() && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn is_upstream_server_error(response: &RepoResponse) -> bool {
+    matches!(response, RepoResponse::Other(resp) if resp.status().is_server_error())
+}
+
+async fn cached_catalog_response(
+    storage: &DynStorage,
+    repository_id: Uuid,
+) -> Result<Option<RepoResponse>, DockerError> {
+    let entries = collect_manifest_entries(storage, repository_id).await?;
+    let repositories: BTreeSet<String> = entries
+        .into_iter()
+        .filter_map(|entry| (!entry.repository.is_empty()).then_some(entry.repository))
+        .collect();
+    if repositories.is_empty() {
+        return Ok(None);
+    }
+    let payload = serde_json::json!({ "repositories": repositories });
+    Ok(Some(RepoResponse::Other(
+        ResponseBuilder::ok()
+            .header("Docker-Distribution-API-Version", "registry/2.0")
+            .header(CONTENT_TYPE, "application/json")
+            .json(&payload),
+    )))
+}
+
+async fn cached_tags_response(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    repository_name: &str,
+) -> Result<Option<RepoResponse>, DockerError> {
+    let entries = collect_manifest_entries(storage, repository_id).await?;
+    let tags: BTreeSet<String> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry.repository == repository_name && !is_digest_reference(&entry.reference)
+        })
+        .map(|entry| entry.reference)
+        .collect();
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    let payload = serde_json::json!({
+        "name": repository_name,
+        "tags": tags,
+    });
+    Ok(Some(RepoResponse::Other(
+        ResponseBuilder::ok()
+            .header("Docker-Distribution-API-Version", "registry/2.0")
+            .header(CONTENT_TYPE, "application/json")
+            .json(&payload),
+    )))
+}
+
+pub(crate) async fn proxy_catalog_or_cached(
+    upstream: &ProxyUpstream,
+    storage: &DynStorage,
+    repository_id: Uuid,
+    query: Option<&str>,
+    accept: Option<&str>,
+) -> Result<RepoResponse, DockerError> {
+    let path = match query {
+        Some(q) => format!("/v2/_catalog?{q}"),
+        None => "/v2/_catalog".to_string(),
+    };
+    let result = proxy_passthrough(upstream, &path, accept).await;
+    let should_fallback = match &result {
+        Err(_) => true,
+        Ok(resp) => is_upstream_server_error(resp),
+    };
+    if should_fallback {
+        match cached_catalog_response(storage, repository_id).await {
+            Ok(Some(cached)) => {
+                warn!(
+                    repository_id = %repository_id,
+                    "Upstream unavailable for Docker catalog; serving cached repositories"
+                );
+                return Ok(cached);
+            }
+            Ok(None) => {}
+            Err(cache_err) => {
+                warn!(
+                    repository_id = %repository_id,
+                    error = %cache_err,
+                    "Failed to read cached Docker catalog"
+                );
+            }
+        }
+    }
+    result
+}
+
+pub(crate) async fn proxy_tags_or_cached(
+    upstream: &ProxyUpstream,
+    storage: &DynStorage,
+    repository_id: Uuid,
+    repository_name: &str,
+    query: Option<&str>,
+    accept: Option<&str>,
+) -> Result<RepoResponse, DockerError> {
+    let upstream_repo = upstream_image_name(repository_name, upstream);
+    let upstream_path = match query {
+        Some(q) => format!("/v2/{upstream_repo}/tags/list?{q}"),
+        None => format!("/v2/{upstream_repo}/tags/list"),
+    };
+    let result = proxy_passthrough(upstream, &upstream_path, accept).await;
+    let should_fallback = match &result {
+        Err(_) => true,
+        Ok(resp) => is_upstream_server_error(resp),
+    };
+    if should_fallback {
+        match cached_tags_response(storage, repository_id, repository_name).await {
+            Ok(Some(cached)) => {
+                warn!(
+                    repository_id = %repository_id,
+                    repository = repository_name,
+                    "Upstream unavailable for Docker tags list; serving cached tags"
+                );
+                return Ok(cached);
+            }
+            Ok(None) => {}
+            Err(cache_err) => {
+                warn!(
+                    repository_id = %repository_id,
+                    repository = repository_name,
+                    error = %cache_err,
+                    "Failed to read cached Docker tags"
+                );
+            }
+        }
+    }
+    result
 }
 
 impl Repository for DockerProxy {

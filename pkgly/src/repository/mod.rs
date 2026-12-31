@@ -23,6 +23,7 @@ mod staging;
 pub use staging::*;
 mod repo_http;
 pub use repo_http::*;
+pub mod ansible;
 mod auth_config;
 pub mod cargo;
 pub mod deb;
@@ -57,6 +58,7 @@ use crate::{
 #[derive(Debug, Clone, DynRepositoryHandler)]
 #[repository_handler(error = DynRepositoryHandlerError)]
 pub enum DynRepository {
+    Ansible(ansible::AnsibleRepository),
     Deb(deb::DebRepository),
     Docker(docker::DockerRegistry),
     Go(go::GoRepository),

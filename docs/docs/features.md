@@ -20,6 +20,7 @@ without guesswork.
 | Debian (APT) | Yes | Yes | Hosted APT repos plus proxy/mirror caching for upstream `dists/`/`pool/` trees ([docs](./repositoryTypes/deb/index.md)). |
 | NuGet | Yes | Yes | NuGet V3 hosted and proxy repositories plus virtual aggregation with hosted publish forwarding ([docs](./repositoryTypes/nuget/index.md)). |
 | Terraform providers | Yes | Yes | Host signed provider releases or cache providers from public registries. Both modes support the Terraform network mirror protocol. Hosted repositories also support optional direct registry discovery ([docs](./repositoryTypes/terraform/index.md)). |
+| Ansible Galaxy | Yes | Yes | Host or proxy Ansible Galaxy roles and collections for real `ansible-galaxy` clients with dependency metadata, bounded validation, and immutable proxy archive caching ([docs](./repositoryTypes/ansible/index.md)). |
 
 ## Platform Capabilities
 

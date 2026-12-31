@@ -586,5 +586,6 @@ async fn anonymous_docker_tokens_preserve_anonymous_identity_and_revoke_access()
     assert!(result.is_err(), "revoked anonymous tokens must be rejected");
 }
 
+mod ansible;
 mod npm;
 mod nuget;

@@ -346,5 +346,23 @@ function repositoryTypesBar() {
         },
       ],
     },
+    {
+      text: "Ansible Galaxy",
+      link: "/repositoryTypes/ansible/",
+      items: [
+        {
+          text: "Hosted Repositories",
+          link: "/repositoryTypes/ansible/hosted",
+        },
+        {
+          text: "Proxy Setup",
+          link: "/repositoryTypes/ansible/proxy",
+        },
+        {
+          text: "HTTP Routes",
+          link: "/repositoryTypes/ansible/routes",
+        },
+      ],
+    },
   ];
 }

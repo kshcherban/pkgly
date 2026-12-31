@@ -26,7 +26,7 @@ use crate::repository::proxy::release_age::{ReleaseAgePolicy, parse_timestamp};
 ///
 /// For listed versions this is the upstream `published` value. Versions whose
 /// publish time could not be established are absent, which blocks them.
-pub(super) type PublishTimes = HashMap<String, String>;
+pub(in crate::repository::nuget) type PublishTimes = HashMap<String, String>;
 
 /// A version whose registration entry carries no usable publish time: it is
 /// unlisted (`listed: false`) or dated with nuget.org's 1900 sentinel.
@@ -47,7 +47,7 @@ pub(super) fn is_sentinel_timestamp(value: &str) -> bool {
     parse_timestamp(value).is_none_or(|parsed| parsed.year() < 1901)
 }
 
-/// Collects publish times from a registration index or page.
+/// Collects publish times from a registration index, page, or standalone leaf.
 ///
 /// Listed versions go into `times`; unlisted ones into `unlisted` for the
 /// caller to resolve. Returns the `@id` of every page whose leaves are not
@@ -58,6 +58,10 @@ pub(super) fn collect_publish_times(
     unlisted: &mut Vec<UnlistedVersion>,
 ) -> Vec<String> {
     let mut external_pages = Vec::new();
+    if registration.get("catalogEntry").is_some() {
+        insert_leaf_time(registration, times, unlisted);
+        return external_pages;
+    }
     for page in items(registration) {
         match page.get("items").and_then(Value::as_array) {
             Some(leaves) => {
@@ -96,7 +100,7 @@ pub(super) fn filter_flatcontainer_index(
 }
 
 /// Returns `true` when `version` was published long enough ago.
-pub(super) fn version_allowed(
+pub(in crate::repository::nuget) fn version_allowed(
     times: &PublishTimes,
     version: &str,
     policy: &ReleaseAgePolicy,

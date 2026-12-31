@@ -746,6 +746,9 @@ impl NpmProxyRegistry {
                                     error: err.to_string(),
                                 }
                             })?;
+                            if path.is_directory() && query.is_none() && status == StatusCode::OK {
+                                cache_registry_root(&self.storage(), self.0.id, path, &body).await;
+                            }
                             let mut builder = ResponseBuilder::default().status(status);
                             if let Some(content_type) = headers.get(CONTENT_TYPE) {
                                 builder = builder.header(CONTENT_TYPE, content_type.clone());
@@ -772,6 +775,79 @@ impl NpmProxyRegistry {
         }
         Ok(None)
     }
+
+    async fn serve_registry_root(
+        &self,
+        path: &StoragePath,
+        query: Option<&str>,
+        include_body: bool,
+    ) -> Result<RepoResponse, NPMRegistryError> {
+        if let Some(response) = self.proxy_passthrough(path, query, include_body).await? {
+            return Ok(response);
+        }
+        serve_cached_registry_root(&self.storage(), self.0.id, path, include_body).await
+    }
+}
+
+const FALLBACK_REGISTRY_ROOT: &[u8] = br#"{"db_name":"registry"}"#;
+
+fn fallback_registry_root(include_body: bool) -> RepoResponse {
+    let builder = ResponseBuilder::ok()
+        .header(CONTENT_TYPE, "application/json")
+        .header(
+            http::header::CONTENT_LENGTH,
+            FALLBACK_REGISTRY_ROOT.len().to_string(),
+        );
+    let response = if include_body {
+        builder.body(FALLBACK_REGISTRY_ROOT.to_vec())
+    } else {
+        builder.empty()
+    };
+    RepoResponse::Other(response)
+}
+
+async fn cache_registry_root(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    path: &StoragePath,
+    body: &[u8],
+) {
+    if serde_json::from_slice::<Value>(body).is_err() {
+        return;
+    }
+    let cache_path = metadata_cache_path_for_npm_proxy(path);
+    match storage
+        .save_file(
+            repository_id,
+            FileContent::Content(body.to_vec()),
+            &cache_path,
+        )
+        .await
+    {
+        Ok(_) | Err(nr_storage::StorageError::PathCollision(_)) => {}
+        Err(error) => warn!(%error, "Failed to cache npm proxy registry root"),
+    }
+}
+
+async fn serve_cached_registry_root(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    path: &StoragePath,
+    include_body: bool,
+) -> Result<RepoResponse, NPMRegistryError> {
+    let cache_path = metadata_cache_path_for_npm_proxy(path);
+    if include_body {
+        if let Some(file) =
+            open_cached_file(storage, repository_id, &cache_path, Some(path)).await?
+        {
+            return Ok(file.into());
+        }
+    } else if let Some(meta) =
+        cached_file_information(storage, repository_id, &cache_path, Some(path)).await?
+    {
+        return Ok(meta.into());
+    }
+    Ok(fallback_registry_root(include_body))
 }
 
 impl Repository for NpmProxyRegistry {
@@ -881,16 +957,9 @@ impl Repository for NpmProxyRegistry {
 
             // Only the registry root is left as a directory here.
             if path.is_directory() {
-                if let Some(response) = this
-                    .proxy_passthrough(&path, query.as_deref(), true)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Ok(RepoResponse::basic_text_response(
-                    StatusCode::NOT_FOUND,
-                    "Directory not found",
-                ));
+                return this
+                    .serve_registry_root(&path, query.as_deref(), true)
+                    .await;
             }
 
             if let Some(tarball) = TarballRequest::parse(&path) {
@@ -991,16 +1060,9 @@ impl Repository for NpmProxyRegistry {
 
             // Only the registry root is left as a directory here.
             if path.is_directory() {
-                if let Some(response) = this
-                    .proxy_passthrough(&path, query.as_deref(), false)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Ok(RepoResponse::basic_text_response(
-                    StatusCode::NOT_FOUND,
-                    "Directory not found",
-                ));
+                return this
+                    .serve_registry_root(&path, query.as_deref(), false)
+                    .await;
             }
 
             let policy = this.release_age_policy();

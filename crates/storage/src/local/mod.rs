@@ -682,7 +682,9 @@ impl Storage for LocalStorage {
             fs::remove_dir_all(path)?;
         } else {
             fs::remove_file(&path)?;
-            LocationMeta::delete_local(path)?;
+            if !is_hidden_file(&path) {
+                LocationMeta::delete_local(path)?;
+            }
         }
         Ok(true)
     }
@@ -734,10 +736,12 @@ impl Storage for LocalStorage {
             .map_err(LocalStorageError::other)??;
 
         // Delete old metadata (wrap in spawn_blocking)
-        let from_meta = from_path.clone();
-        spawn_blocking(move || LocationMeta::delete_local(&from_meta))
-            .await
-            .map_err(LocalStorageError::other)??;
+        if !is_hidden_file(&from_path) {
+            let from_meta = from_path.clone();
+            spawn_blocking(move || LocationMeta::delete_local(&from_meta))
+                .await
+                .map_err(LocalStorageError::other)??;
+        }
 
         // Update metadata for new location
         if !is_hidden_file(&to_path) {

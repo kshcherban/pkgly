@@ -2,7 +2,7 @@
 // ABOUTME: Verifies upstream OpenPGP signatures and SHA-256 digests before caching archives locally.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,7 +43,10 @@ use crate::{
 
 use super::{
     TerraformRepositoryError,
-    catalog::{load_release_metadata_from_storage, record_proxy_platform},
+    catalog::{
+        list_provider_versions, load_release_metadata_from_storage,
+        parse_release_metadata_from_version_data, record_proxy_platform,
+    },
     configs::{TerraformProxyConfig, TerraformRepositoryConfigType},
     hosted::json_response,
     mirror::{
@@ -332,42 +335,14 @@ impl TerraformProxy {
             return Ok(parsed);
         }
 
-        match self.fetch_url_bytes(url, scope).await {
-            Ok((status, bytes, effective)) if status.is_success() => {
-                let mut parsed: T = serde_json::from_slice(&bytes).map_err(|err| {
-                    TerraformRepositoryError::BadGateway(format!("invalid upstream JSON: {err}"))
-                })?;
-                normalize(&effective, &mut parsed)?;
-                self.write_cache(cache_key, &serde_json::to_vec(&parsed)?)
-                    .await;
-                Ok(parsed)
-            }
-            Ok((StatusCode::NOT_FOUND, _, _)) => Err(TerraformRepositoryError::NotFound(
-                "upstream resource not found".to_string(),
-            )),
-            Ok((status, _, _)) => {
-                if !transient_status(status) {
-                    return Err(status_error(status));
-                }
-                if let Some((stale, _)) = cached
-                    && let Ok(parsed) = serde_json::from_slice::<T>(&stale)
-                {
-                    warn!(cache_key = %cache_key, %status, "Serving stale Terraform metadata after upstream error");
-                    return Ok(parsed);
-                }
-                Err(status_error(status))
-            }
-            Err(err) => {
-                if transient(&err)
-                    && let Some((stale, _)) = cached
-                    && let Ok(parsed) = serde_json::from_slice::<T>(&stale)
-                {
-                    warn!(cache_key = %cache_key, error = %err, "Serving stale Terraform metadata after upstream outage");
-                    return Ok(parsed);
-                }
-                Err(err)
-            }
+        let outcome = self.fetch_url_bytes(url, scope).await;
+        let (parsed, should_write) =
+            handle_cached_json_outcome(cache_key, outcome, cached.as_ref(), normalize)?;
+        if should_write {
+            self.write_cache(cache_key, &serde_json::to_vec(&parsed)?)
+                .await;
         }
+        Ok(parsed)
     }
 
     async fn discover_providers_url(
@@ -445,23 +420,59 @@ impl TerraformProxy {
         .await
     }
 
+    async fn fetch_upstream_index_versions(
+        &self,
+        address: &ProviderAddress,
+        base_url: &Url,
+        scope: &UrlScope,
+        ttl: u64,
+    ) -> Result<Vec<String>, TerraformRepositoryError> {
+        let providers_url = self
+            .discover_providers_url(&address.hostname, base_url, scope, ttl)
+            .await?;
+        let versions_doc = self
+            .fetch_versions(address, &providers_url, scope, ttl)
+            .await?;
+        Ok(versions_doc
+            .versions
+            .into_iter()
+            .map(|entry| entry.version)
+            .collect())
+    }
+
     async fn serve_mirror_index(
         &self,
         address: &ProviderAddress,
         head_only: bool,
     ) -> Result<RepoResponse, RepositoryHandlerError> {
         let (base_url, scope, ttl) = self.resolve_route(&address.hostname)?;
-        let providers_url = self
-            .discover_providers_url(&address.hostname, &base_url, &scope, ttl)
-            .await?;
-        let versions_doc = self
-            .fetch_versions(address, &providers_url, &scope, ttl)
-            .await?;
-        let version_refs: Vec<&str> = versions_doc
-            .versions
-            .iter()
-            .map(|entry| entry.version.as_str())
-            .collect();
+        let versions = match self
+            .fetch_upstream_index_versions(address, &base_url, &scope, ttl)
+            .await
+        {
+            Ok(versions) => versions,
+            Err(err) if can_fallback_to_cache(&err) => {
+                let cached = list_cached_provider_versions(
+                    &self.0.site.database,
+                    &self.0.storage,
+                    self.id(),
+                    address,
+                )
+                .await;
+                if cached.is_empty() {
+                    return Err(err.into());
+                }
+                warn!(
+                    provider = %address.project_key(),
+                    error = %err,
+                    count = cached.len(),
+                    "Serving cached Terraform provider index after upstream error"
+                );
+                cached
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let version_refs: Vec<&str> = versions.iter().map(String::as_str).collect();
         let index = registry_versions_to_mirror_index(version_refs);
         json_response(&index, false, head_only)
     }
@@ -557,8 +568,9 @@ impl TerraformProxy {
                     .await;
                 Ok(release)
             }
-            Err(err) if transient(&err) => cached.map(|(r, _)| r).or(persisted).ok_or(err),
-            Err(err) => Err(err),
+            Err(err) => {
+                select_release_fallback(address, version, err, cached.map(|(r, _)| r), persisted)
+            }
         }
     }
 
@@ -1062,6 +1074,180 @@ pub(super) fn transient(err: &TerraformRepositoryError) -> bool {
         err,
         TerraformRepositoryError::Unavailable(_) | TerraformRepositoryError::GatewayTimeout(_)
     )
+}
+
+pub(super) fn can_fallback_to_cache(err: &TerraformRepositoryError) -> bool {
+    transient(err) || matches!(err, TerraformRepositoryError::BadGateway(_))
+}
+
+fn parse_cached_json<T: for<'de> Deserialize<'de>>(cached: Option<&(Vec<u8>, bool)>) -> Option<T> {
+    cached.and_then(|(bytes, _)| serde_json::from_slice::<T>(bytes).ok())
+}
+
+pub(super) fn handle_cached_json_outcome<T: for<'de> Deserialize<'de>>(
+    cache_key: &str,
+    outcome: Result<(StatusCode, Vec<u8>, Url), TerraformRepositoryError>,
+    cached: Option<&(Vec<u8>, bool)>,
+    normalize: fn(&Url, &mut T) -> Result<(), TerraformRepositoryError>,
+) -> Result<(T, bool), TerraformRepositoryError> {
+    let err = match outcome {
+        Ok((status, bytes, effective)) if status.is_success() => {
+            match serde_json::from_slice::<T>(&bytes) {
+                Ok(mut parsed) => {
+                    normalize(&effective, &mut parsed)?;
+                    return Ok((parsed, true));
+                }
+                Err(parse_err) => TerraformRepositoryError::BadGateway(format!(
+                    "invalid upstream JSON: {parse_err}"
+                )),
+            }
+        }
+        Ok((StatusCode::NOT_FOUND, _, _)) => {
+            return Err(TerraformRepositoryError::NotFound(
+                "upstream resource not found".to_string(),
+            ));
+        }
+        Ok((status, _, _)) => status_error(status),
+        Err(err) => err,
+    };
+    if can_fallback_to_cache(&err)
+        && let Some(fallback) = parse_cached_json::<T>(cached)
+    {
+        warn!(cache_key = %cache_key, error = %err, "Serving stale Terraform metadata after upstream error");
+        return Ok((fallback, false));
+    }
+    Err(err)
+}
+
+pub(super) fn select_release_fallback(
+    address: &ProviderAddress,
+    version: &Version,
+    err: TerraformRepositoryError,
+    cached: Option<ProviderReleaseMetadata>,
+    persisted: Option<ProviderReleaseMetadata>,
+) -> Result<ProviderReleaseMetadata, TerraformRepositoryError> {
+    if can_fallback_to_cache(&err)
+        && let Some(fallback) = cached.or(persisted)
+    {
+        warn!(
+            provider = %address.project_key(),
+            %version,
+            error = %err,
+            "Serving cached Terraform release metadata after upstream error"
+        );
+        return Ok(fallback);
+    }
+    Err(err)
+}
+
+async fn release_has_cached_archive(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    address: &ProviderAddress,
+    version: &Version,
+    release: &ProviderReleaseMetadata,
+) -> bool {
+    for platform in release.platforms.values() {
+        let path = StoragePath::from(provider_archive_storage_path(
+            address,
+            version,
+            &platform.os,
+            &platform.arch,
+        ));
+        if storage
+            .file_exists(repository_id, &path)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) async fn list_cached_versions_from_storage(
+    storage: &DynStorage,
+    repository_id: Uuid,
+    address: &ProviderAddress,
+) -> Vec<String> {
+    let provider_dir = StoragePath::from(format!("providers/{}", address.project_key()));
+    let Ok(Some(StorageFile::Directory { files, .. })) =
+        storage.open_file(repository_id, &provider_dir).await
+    else {
+        return Vec::new();
+    };
+    let mut versions = BTreeSet::new();
+    for entry in files {
+        if !matches!(entry.file_type, FileType::Directory(_)) {
+            continue;
+        }
+        let Ok(version) = Version::parse(&entry.name) else {
+            continue;
+        };
+        let Ok(Some(release)) =
+            load_release_metadata_from_storage(storage, repository_id, address, &version).await
+        else {
+            continue;
+        };
+        if release_has_cached_archive(storage, repository_id, address, &version, &release).await {
+            versions.insert(version.to_string());
+        }
+    }
+    versions.into_iter().collect()
+}
+
+async fn list_cached_provider_versions(
+    database: &sqlx::PgPool,
+    storage: &DynStorage,
+    repository_id: Uuid,
+    address: &ProviderAddress,
+) -> Vec<String> {
+    let mut versions = BTreeSet::new();
+    match list_provider_versions(database, repository_id, address).await {
+        Ok(rows) => {
+            for row in rows {
+                let Ok(version) = Version::parse(&row.version) else {
+                    continue;
+                };
+                let release = match parse_release_metadata_from_version_data(&row.extra.0) {
+                    Some(meta) => Some(meta),
+                    None => load_release_metadata_from_storage(
+                        storage,
+                        repository_id,
+                        address,
+                        &version,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                };
+                if let Some(release) = release
+                    && release_has_cached_archive(
+                        storage,
+                        repository_id,
+                        address,
+                        &version,
+                        &release,
+                    )
+                    .await
+                {
+                    versions.insert(version.to_string());
+                }
+            }
+        }
+        Err(err) => {
+            warn!(
+                repository_id = %repository_id,
+                provider = %address.project_key(),
+                error = %err,
+                "Failed to list cached Terraform provider versions from database"
+            );
+        }
+    }
+    if versions.is_empty() {
+        versions.extend(list_cached_versions_from_storage(storage, repository_id, address).await);
+    }
+    versions.into_iter().collect()
 }
 
 fn map_upstream_error(err: UpstreamError) -> TerraformRepositoryError {

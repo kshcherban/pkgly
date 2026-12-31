@@ -25,7 +25,8 @@ commands=(
     'docker --version' 'python3 -m pip --version' 'twine --version'
     'ruby --version' 'bundle --version' 'php --version' 'composer --version'
     'go version' 'helm version --short' 'dotnet --version' 'cargo --version'
-    'rustfmt --version' 'dpkg-deb --version'
+    'rustfmt --version' 'dpkg-deb --version' \
+    '/opt/ansible-2.18/bin/ansible-galaxy --version' '/opt/ansible-2.22/bin/ansible-galaxy --version'
 )
 for command in "${commands[@]}"; do
     if ! bash -c "$command" >"$workspace/tool.log" 2>&1; then

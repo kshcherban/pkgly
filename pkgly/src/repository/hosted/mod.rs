@@ -1,5 +1,6 @@
 //! Hosted repository implementations and archive measurements.
 
+pub use crate::repository::ansible::AnsibleRepository;
 pub use crate::repository::cargo::CargoRegistry;
 pub use crate::repository::deb::DebRepository;
 pub use crate::repository::docker::hosted::DockerHosted;
