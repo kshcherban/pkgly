@@ -386,17 +386,21 @@ run_single_suite() {
         local tls_compose=("${COMPOSE_CMD[@]}" -f "$DOCKER_DIR/docker-compose.terraform.yml")
         local terraform_test=("${COMPOSE_CMD[@]}" exec -T test-runner bash /tests/test_terraform.sh)
         local tf_log="${RUN_RESULTS_DIR}/pkgly-terraform.log"
-        if "${terraform_test[@]}" --prepare && "${tls_compose[@]}" up -d --no-deps pkgly; then
-            if "${terraform_test[@]}"; then
-                append_pkgly_phase_logs "terraform tls" "$tf_log"
-                if "${tls_compose[@]}" -f "$DOCKER_DIR/docker-compose.terraform-offline.yml" up -d --no-deps pkgly; then
-                    if "${terraform_test[@]}" --offline; then
-                        suite_passed=1
+        local pre_tf_log="${RUN_RESULTS_DIR}/pkgly-pre-terraform.log"
+        if "${terraform_test[@]}" --prepare; then
+            append_pkgly_phase_logs "pre-terraform" "$pre_tf_log"
+            if "${tls_compose[@]}" up -d --no-deps pkgly; then
+                if "${terraform_test[@]}"; then
+                    append_pkgly_phase_logs "terraform tls" "$tf_log"
+                    if "${tls_compose[@]}" -f "$DOCKER_DIR/docker-compose.terraform-offline.yml" up -d --no-deps pkgly; then
+                        if "${terraform_test[@]}" --offline; then
+                            suite_passed=1
+                        fi
+                        append_pkgly_phase_logs "terraform offline" "$tf_log"
                     fi
-                    append_pkgly_phase_logs "terraform offline" "$tf_log"
+                else
+                    append_pkgly_phase_logs "terraform tls" "$tf_log"
                 fi
-            else
-                append_pkgly_phase_logs "terraform tls" "$tf_log"
             fi
         fi
         # Always restore HTTP for subsequent suites, including after a failed CLI install.
@@ -650,11 +654,16 @@ WALL_SECONDS=$(( $(date +%s) - RUN_START_TS ))
 
 # Capture server logs before stopping containers when any suite fails.
 if [ "$FAILED_SUITES" -gt 0 ]; then
-    "${COMPOSE_CMD[@]}" logs --no-color pkgly > "${RUN_RESULTS_DIR}/pkgly.log" 2>&1 || true
+    : > "${RUN_RESULTS_DIR}/pkgly.log"
+    if [ -s "${RUN_RESULTS_DIR}/pkgly-pre-terraform.log" ]; then
+        cat "${RUN_RESULTS_DIR}/pkgly-pre-terraform.log" >> "${RUN_RESULTS_DIR}/pkgly.log"
+    fi
     if [ -s "${RUN_RESULTS_DIR}/pkgly-terraform.log" ]; then
         cat "${RUN_RESULTS_DIR}/pkgly-terraform.log" >> "${RUN_RESULTS_DIR}/pkgly.log"
     fi
+    append_pkgly_phase_logs "post-terraform" "${RUN_RESULTS_DIR}/pkgly.log"
 fi
+rm -f "${RUN_RESULTS_DIR}/pkgly-pre-terraform.log" "${RUN_RESULTS_DIR}/pkgly-terraform.log"
 
 REPORT_ARGS=(
     --results-dir "$RUN_RESULTS_DIR"

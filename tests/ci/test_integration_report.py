@@ -165,3 +165,32 @@ class IntegrationReportTest(unittest.TestCase):
         self.assertTrue(saw_real_error)
         self.assertTrue(saw_real_endgroup)
 
+    def test_pkgly_highlights_surface_warnings_errors_and_matching_request_ids(self):
+        self.records.write_text("python_virtual\tparallel\tFAIL\t42\n")
+        (self.results_dir / "python_virtual.log").write_text(
+            "  Testing: fetch urllib3 ... \x1b[0;31m✗ FAIL\x1b[0m\n"
+            "    Error: Could not fetch both virtual indexes\n"
+            "      | x-request-id: 896f3b6f-c305-493b-9ad4-a0bd00807afd\n"
+        )
+        pkgly_lines = [
+            "pkgly-1  | 2027-01-01T22:53:32Z DEBUG unrelated early line",
+            "pkgly-1  | 2027-01-01T22:53:32Z  WARN pkgly::repository::python::proxy: upstream 503",
+            "pkgly-1  | 2027-01-01T22:53:32Z DEBUG request_id=896f3b6f-c305-493b-9ad4-a0bd00807afd status=502",
+        ] + [f"pkgly-1  | 2027-01-01T22:55:00Z DEBUG trailing-line-{i}" for i in range(1, 251)]
+        (self.results_dir / "pkgly.log").write_text("\n".join(pkgly_lines) + "\n")
+
+        result = self.run_report(wall_seconds=122, github_actions=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        highlights_header = "::group::Pkgly warnings/errors and matching requests"
+        tail_header = "::group::Pkgly server logs (tail 200)"
+        self.assertIn(highlights_header, result.stdout)
+        self.assertIn(tail_header, result.stdout)
+
+        highlights_section = result.stdout.split(highlights_header, 1)[1].split("::endgroup::", 1)[0]
+        self.assertIn("upstream 503", highlights_section)
+        self.assertIn("896f3b6f-c305-493b-9ad4-a0bd00807afd", highlights_section)
+        self.assertNotIn("unrelated early line", highlights_section)
+        self.assertNotIn("trailing-line-250", highlights_section)
+        self.assertIn("::stop-commands::", highlights_section)
+

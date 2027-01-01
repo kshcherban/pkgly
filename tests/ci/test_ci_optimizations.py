@@ -165,8 +165,14 @@ class CiOptimizationsTest(unittest.TestCase):
         self.assertLess(init_pos, up_pos)
 
         self.assertIn("pkgly-terraform.log", runner)
+        self.assertIn("pkgly-pre-terraform.log", runner)
+        pre_tf_pos = runner.index('append_pkgly_phase_logs "pre-terraform"')
+        tls_up_pos = runner.index('"${tls_compose[@]}" up -d --no-deps pkgly')
+        self.assertLess(pre_tf_pos, tls_up_pos)
         self.assertIn('append_pkgly_phase_logs "terraform tls"', runner)
         self.assertIn('append_pkgly_phase_logs "terraform offline"', runner)
+        self.assertIn('append_pkgly_phase_logs "post-terraform"', runner)
+        self.assertIn('rm -f "${RUN_RESULTS_DIR}/pkgly-pre-terraform.log" "${RUN_RESULTS_DIR}/pkgly-terraform.log"', runner)
 
         for phase in ("PKGLY_S3_PHASE=post_restart", "PKGLY_S3_PHASE=cleanup"):
             with self.subTest(phase=phase):

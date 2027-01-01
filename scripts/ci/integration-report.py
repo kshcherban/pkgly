@@ -9,10 +9,12 @@ import sys
 
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+REQUEST_ID_PATTERN = re.compile(r"x-request-id:\s*([A-Za-z0-9-]+)", re.IGNORECASE)
 FAILURE_MARKERS = ("✗ FAIL", "Error:", "      | ", "AssertionError", "Traceback", "FAILED")
 MAX_EXCERPT_LINES = 80
 FALLBACK_TAIL_LINES = 40
 PKGLY_LOG_TAIL_LINES = 200
+PKGLY_HIGHLIGHT_LIMIT = 200
 
 
 def strip_ansi(text):
@@ -102,6 +104,23 @@ def print_terminal_table(records, wall_seconds):
     print(f"Total: {len(records)}  Passed: {passed}  Failed: {failed}  Wall time: {wall_seconds}s")
 
 
+def extract_request_ids(failed_entries):
+    request_ids = set()
+    for _, _, excerpt in failed_entries:
+        for line in excerpt:
+            for match in REQUEST_ID_PATTERN.finditer(line):
+                request_ids.add(match.group(1))
+    return request_ids
+
+
+def extract_pkgly_highlights(pkgly_lines, request_ids, limit=PKGLY_HIGHLIGHT_LIMIT):
+    matches = [
+        line for line in pkgly_lines
+        if " WARN " in line or " ERROR " in line or any(req_id in line for req_id in request_ids)
+    ]
+    return matches[-limit:]
+
+
 def emit_safe_raw_lines(lines, github_actions):
     if not github_actions:
         for line in lines:
@@ -143,6 +162,12 @@ def emit_github_actions_output(failed_entries, results_dir):
     pkgly_log = results_dir / "pkgly.log"
     if pkgly_log.exists():
         pkgly_lines = strip_ansi(pkgly_log.read_text(errors="replace")).splitlines()
+        request_ids = extract_request_ids(failed_entries)
+        highlights = extract_pkgly_highlights(pkgly_lines, request_ids)
+        if highlights:
+            print("::group::Pkgly warnings/errors and matching requests")
+            emit_safe_raw_lines(highlights, True)
+            print("::endgroup::")
         print(f"::group::Pkgly server logs (tail {PKGLY_LOG_TAIL_LINES})")
         emit_safe_raw_lines(pkgly_lines[-PKGLY_LOG_TAIL_LINES:], True)
         print("::endgroup::")
