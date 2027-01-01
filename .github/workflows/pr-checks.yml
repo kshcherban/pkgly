@@ -60,7 +60,7 @@ jobs:
           if [[ "$GITHUB_RUN_ATTEMPT" == 2 ]]; then
             export CARGO_LOG=cargo::compiler::fingerprint=info,cargo::core::compiler::fingerprint=info
           fi
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
 
   integration-tests:
     if: github.event_name == 'pull_request'
@@ -79,16 +79,58 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE_NAME=${image}" >> "$GITHUB_ENV"
           base_image=$(bash scripts/ci/base-image.sh "$BASE_SHA" "$image")
-          if [[ -n "$base_image" ]] && docker pull "$base_image"; then
+          runner="$image:$(bash scripts/ci/runner-tag.sh)"
+
+          pull_pkgly_rc=1
+          pid_pkgly=""
+          if [[ -n "$base_image" ]]; then
+            docker pull "$base_image" &
+            pid_pkgly=$!
+          fi
+
+          docker pull "$runner" &
+          pid_runner=$!
+
+          if [[ -n "$pid_pkgly" ]]; then
+            set +e
+            wait "$pid_pkgly"
+            pull_pkgly_rc=$?
+            set -e
+          fi
+
+          set +e
+          wait "$pid_runner"
+          pull_runner_rc=$?
+          set -e
+
+          if [[ "$pull_pkgly_rc" -eq 0 ]]; then
             docker tag "$base_image" pkgly:test
             echo "pkgly=true" >> "$GITHUB_OUTPUT"
           fi
 
-          runner="$image:$(bash scripts/ci/runner-tag.sh)"
-          if docker pull "$runner"; then
+          python_fixture_changed=true
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            if git diff --quiet "$BASE_SHA" HEAD -- tests/fixtures/python; then
+              python_fixture_changed=false
+            fi
+          elif git cat-file -e "HEAD^1^{commit}" 2>/dev/null; then
+            if git diff --quiet HEAD^1 HEAD -- tests/fixtures/python; then
+              python_fixture_changed=false
+            fi
+          fi
+
+          if [[ "$pull_runner_rc" -eq 0 ]]; then
             docker tag "$runner" pkgly-test-runner:ci
             echo "runner=true" >> "$GITHUB_OUTPUT"
+            if [[ "$python_fixture_changed" == "true" ]]; then
+              echo "check_runner_tools=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "check_runner_tools=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "check_runner_tools=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
         if: steps.images.outputs.pkgly != 'true' || steps.images.outputs.runner != 'true'
@@ -104,8 +146,8 @@ jobs:
           build-args: CARGO_INCREMENTAL=0
           cache-from: |
             type=gha,scope=pkgly-pr-amd64
-            type=registry,ref=ghcr.io/kshcherban/pkgly:buildcache-amd64
-          cache-to: type=gha,scope=pkgly-pr-amd64,mode=max,ignore-error=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-amd64
+          cache-to: type=gha,scope=pkgly-pr-amd64,mode=min,ignore-error=true
       - name: Build integration test runner
         if: steps.images.outputs.runner != 'true'
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
@@ -116,33 +158,51 @@ jobs:
           tags: pkgly-test-runner:ci
           load: true
           pull: true
-          cache-from: type=gha,scope=test-runner-pr-amd64
+          cache-from: |
+            type=gha,scope=test-runner-pr-amd64
+            type=registry,ref=${{ env.IMAGE_NAME }}:test-runner-buildcache
           cache-to: type=gha,scope=test-runner-pr-amd64,mode=min,ignore-error=true
       - name: Check test-runner tools
+        if: steps.images.outputs.check_runner_tools == 'true'
         run: |
           docker run --rm \
             -v "$PWD/tests/docker/test-runner.sh:/test-runner.sh:ro" \
             -v "$PWD/tests/fixtures:/fixtures:ro" \
             pkgly-test-runner:ci bash /test-runner.sh
-      - run: ./tests/run_integration_tests.sh
+      - name: Run integration tests
+        run: ./tests/run_integration_tests.sh
         env:
           PKGLY_INTEGRATION_COMPOSE_OVERRIDE: ${{ github.workspace }}/tests/docker/docker-compose.ci-cache.yml
+          PKGLY_INTEGRATION_RESULTS_DIR: ${{ github.workspace }}/tests/results
+          PKGLY_TEST_JOBS: "4"
+      - name: Upload integration failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-test-logs
+          path: tests/results
+          retention-days: 7
+          if-no-files-found: ignore
 
-  chart-changes:
+  helm-lint:
     if: github.event_name == 'pull_request'
-    name: detect chart changes
+    name: helm lint and unit
     runs-on: ubuntu-24.04
-    outputs:
-      changed: ${{ steps.changes.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set +e
-          git diff --quiet "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" -- charts/
+          if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git diff --quiet "$BASE_SHA" HEAD -- charts/
+          else
+            git diff --quiet HEAD^1 HEAD -- charts/
+          fi
           status=$?
           set -e
 
@@ -151,14 +211,6 @@ jobs:
             1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
             *) exit "$status" ;;
           esac
-
-  helm-lint:
-    name: helm lint and unit
-    needs: chart-changes
-    if: needs.chart-changes.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - run: ./charts/pkgly/tests/unit.sh
+      - name: Run Helm lint and unit tests
+        if: steps.changes.outputs.changed == 'true'
+        run: ./charts/pkgly/tests/unit.sh
