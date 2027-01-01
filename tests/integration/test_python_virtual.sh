@@ -402,7 +402,8 @@ else
 fi
 
 print_test "Upload ${VERSION_1} to python-hosted (member 1)"
-cat > "$HOME/.pypirc" <<EOF
+PYPIRC_FILE="$WORKSPACE/.pypirc"
+cat > "$PYPIRC_FILE" <<EOF
 [distutils]
 index-servers =
     pkgly-hosted
@@ -425,7 +426,7 @@ username: ${TEST_USER}
 password: ${TEST_PASSWORD}
 EOF
 
-if run_cmd twine upload --repository pkgly-hosted dist/*; then
+if run_cmd twine upload --config-file "$PYPIRC_FILE" --repository pkgly-hosted dist/*; then
     pass
 else
     fail "twine upload to python-hosted failed"
@@ -439,7 +440,7 @@ rm -rf dist/ build/ *.egg-info
 if ! run_cmd python3 setup.py sdist bdist_wheel; then
     fail "Failed to rebuild package artifacts"
 else
-    if run_cmd twine upload --repository pkgly-hosted-2 dist/*; then
+    if run_cmd twine upload --config-file "$PYPIRC_FILE" --repository pkgly-hosted-2 dist/*; then
         pass
     else
         fail "twine upload to python-hosted-2 failed"
@@ -671,7 +672,7 @@ rm -rf dist/ build/ *.egg-info
 if ! run_cmd python3 setup.py sdist bdist_wheel; then
     fail "Failed to rebuild publish-forwarding artifacts"
 else
-    if run_cmd twine upload --repository pkgly-virtual dist/*; then
+    if run_cmd twine upload --config-file "$PYPIRC_FILE" --repository pkgly-virtual dist/*; then
         pass
     else
         fail "twine upload to python-virtual failed"
@@ -706,6 +707,5 @@ fi
 
 # Cleanup
 cleanup_workspace "$WORKSPACE"
-rm -f "$HOME/.pypirc"
 
 print_summary

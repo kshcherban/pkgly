@@ -14,24 +14,27 @@ Expected output:
 ============================================
 
 Starting test environment...
-Waiting for services to be ready...
 ✓ All services are healthy
+Restarting Pkgly to load seeded repositories...
+✓ Pkgly restarted
 
-Running maven integration tests...
-  Testing: Building Maven test artifact ... ✓ PASS
-  Testing: Upload JAR to maven-hosted ... ✓ PASS
-  [... more tests ...]
+Running 18 parallel-safe suites (jobs=4)...
+[PASS] access_logs (3s)
+[PASS] web_refresh (5s)
+[... more suites ...]
 
-✓ maven tests PASSED
+Running 3 serial suites...
+[PASS] s3 (42s)
+[PASS] storage_deletion (18s)
+[PASS] terraform (35s)
 
-[... more test suites ...]
-
-============================================
- Final Test Summary
-============================================
-  Total test suites:  7
-  Suites passed:      7
-  Suites failed:      0
+Suite             Phase     Status  Duration
+--------------------------------------------
+access_logs       parallel  PASS          3s
+web_refresh       parallel  PASS          5s
+[... more suites ...]
+--------------------------------------------
+Total: 21  Passed: 21  Failed: 0  Wall time: 185s
 
 ✓ ALL INTEGRATION TESTS PASSED
 ```
@@ -57,6 +60,15 @@ Running maven integration tests...
 ### Quick Test During Development
 
 ```bash
+# Run tests sequentially with live output
+./run_integration_tests.sh -j 1 maven npm
+
+# Preview the parallel/serial execution plan
+./run_integration_tests.sh --list-plan
+
+# Save per-suite logs (and pkgly.log on failure) under a fresh run-XXXXXX subdirectory
+./run_integration_tests.sh --results-dir ./results
+
 # Keep environment running between test runs
 ./run_integration_tests.sh --keep-running maven
 
@@ -139,6 +151,12 @@ export PKGLY_URL="http://localhost:8888"
 # Override test token (default: NPDxeLFM8ehXKteIHW7DFy1chf2QaYdf)
 export TEST_TOKEN="your-token-here"
 
+# Control parallel worker count (default: 4)
+export PKGLY_TEST_JOBS="4"
+
+# Directory for per-run logs (run-XXXXXX subdirectory; includes pkgly.log on failure)
+export PKGLY_INTEGRATION_RESULTS_DIR="./results"
+
 # Run tests
 ./run_integration_tests.sh
 ```
@@ -163,6 +181,9 @@ export TEST_TOKEN="your-token-here"
 --clean                                        # Clean environment first
 --keep-running                                 # Don't stop after tests
 --verbose                                      # Enable debug output
+-j, --jobs N                                   # Parallel worker count (default: 4)
+--results-dir DIR                              # Save logs in a fresh run-XXXXXX dir (pkgly.log on failure)
+--list-plan                                    # Print parallel/serial plan and exit
 
 # Docker commands
 docker compose -f docker/docker-compose.test.yml up -d      # Start environment

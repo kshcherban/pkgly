@@ -92,8 +92,9 @@ fi
 # Test 2: Upload package to hosted repository
 print_test "Upload package to python-hosted using twine"
 
-# Create .pypirc for authentication
-cat > "$HOME/.pypirc" <<EOF
+# Create .pypirc inside workspace for isolated authentication
+PYPIRC_FILE="$WORKSPACE/.pypirc"
+cat > "$PYPIRC_FILE" <<EOF
 [distutils]
 index-servers =
     pkgly-test
@@ -104,7 +105,7 @@ username: ${TEST_USER}
 password: ${TEST_PASSWORD}
 EOF
 
-if run_cmd twine upload --repository pkgly-test dist/*; then
+if run_cmd twine upload --config-file "$PYPIRC_FILE" --repository pkgly-test dist/*; then
     pass
 else
     fail "twine upload failed"
@@ -167,7 +168,7 @@ if ! run_cmd python3 setup.py sdist bdist_wheel; then
     fail "Failed to rebuild package artifacts"
 fi
 
-if run_cmd twine upload --repository pkgly-test dist/*; then
+if run_cmd twine upload --config-file "$PYPIRC_FILE" --repository pkgly-test dist/*; then
     pass
 else
     fail "Failed to upload second version"
@@ -324,6 +325,5 @@ done
 
 # Cleanup
 cleanup_workspace "$WORKSPACE"
-rm -f "$HOME/.pypirc"
 
 print_summary

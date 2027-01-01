@@ -24,6 +24,9 @@ concurrency:
   group: test-runner-cache-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
 jobs:
   test-runner:
     if: github.ref == 'refs/heads/main'
@@ -32,7 +35,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Normalize GHCR image name
+        run: printf 'IMAGE_NAME=%s\n' "${IMAGE_NAME,,}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f
         with:
           context: ./tests/docker
@@ -42,20 +53,16 @@ jobs:
           load: true
           pull: true
           no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=registry,ref={0}:test-runner-buildcache', env.IMAGE_NAME) || '' }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:test-runner-buildcache,mode=max
       - name: Check test-runner tools
         run: |
           docker run --rm \
             -v "$PWD/tests/docker/test-runner.sh:/test-runner.sh:ro" \
             -v "$PWD/tests/fixtures:/fixtures:ro" \
             pkgly-test-runner:ci bash /test-runner.sh
-      - name: Log in to GHCR
-        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish tested image
         run: |
-          runner="ghcr.io/${GITHUB_REPOSITORY,,}:$(bash scripts/ci/runner-tag.sh)"
+          runner="${IMAGE_NAME}:$(bash scripts/ci/runner-tag.sh)"
           docker tag pkgly-test-runner:ci "$runner"
           docker push "$runner"

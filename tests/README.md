@@ -66,6 +66,7 @@ tests/
 ## Prerequisites
 
 - Docker and Docker Compose installed
+- Python 3 on the host (used by the integration reporter and `mcp` suite)
 - Sufficient disk space (~2GB for images)
 - Port 8888 available (or configure different port)
 
@@ -105,7 +106,30 @@ cd tests
 
 # Verbose output
 ./run_integration_tests.sh --verbose
+
+# Control parallel concurrency (default: 4; use -j 1 for sequential live output)
+./run_integration_tests.sh -j 2
+./run_integration_tests.sh -j 1 maven npm
+
+# Keep per-suite logs (and pkgly.log on failure) inside a fresh run-XXXXXX directory
+./run_integration_tests.sh --results-dir ./results
+
+# Preview the parallel/serial execution plan without starting Docker
+./run_integration_tests.sh --list-plan
 ```
+
+### Parallel Execution and Failure Reporting
+
+The orchestrator runs 18 independent suites in a bounded parallel worker pool (default `-j 4`,
+slowest suites scheduled first) and then runs the 3 stateful suites serially: `s3`,
+`storage_deletion`, and `terraform`. Pass `-j 1` (or select a single suite) to stream output live;
+otherwise each suite writes to a fresh `<results-dir>/run-XXXXXX/<suite>.log` directory and prints
+a compact `[PASS]`/`[FAIL]` line as it finishes. At the end of every run,
+`scripts/ci/integration-report.py` prints a summary table with durations and wall time plus
+ANSI-stripped failure excerpts (and saves `pkgly.log` on failure, including Terraform TLS/offline
+phase snapshots, before stopping containers). In GitHub Actions it also emits `::error::`
+annotations, collapsible `::group::` logs wrapped with `::stop-commands::`, and a Markdown step
+summary.
 
 ## Test Environment
 
